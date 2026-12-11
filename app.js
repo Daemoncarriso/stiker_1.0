@@ -1,0 +1,2375 @@
+/**
+ * FaceOverlay — app.js
+ *
+ * Flujo de la interfaz (5 pasos), preparación del rostro, composición cuadro a cuadro,
+ * codificación con WebCodecs + mp4-muxer y modo alternativo con MediaRecorder.
+ *
+ * Privacidad: todo ocurre en este dispositivo. No hay fetch a otros dominios, ni
+ * analítica, ni cookies, ni almacenamiento de archivos. Los blobs se liberan con
+ * URL.revokeObjectURL en cuanto dejan de usarse.
+ */
+import { installNetworkGuard, FACE_OVAL, LANDMARKS, createEngine } from './worker.js';
+
+installNetworkGuard(window);
+
+/* =================================================================== constantes */
+
+const OUT_W = 1280;
+const OUT_H = 720;
+const FPS = 30;
+const MAX_DURATION_S = 10 * 60;
+const DURATION_TOLERANCE_S = 0.5;     // margen por redondeo del contenedor
+const SMOOTH_ALPHA = 0.6;             // EMA de posición, escala y rotación
+const COLOR_ALPHA = 0.25;             // EMA del ajuste de color (más lento para evitar parpadeo)
+const COLOR_STRENGTH = 0.9;           // 1 = igualar el color medio por completo
+const HOLD_FRAMES = 10;               // cuadros sin cara en los que se mantiene la última pose
+const MAX_FACE_IMAGE_SIDE = 1600;     // la foto se reduce a este lado máximo para detectar
+const MAX_CUTOUT_SIDE = 640;          // tamaño máximo del recorte del rostro
+const VIDEO_BITRATE = 5_000_000;
+const AUDIO_BITRATE = 128_000;
+const KEYFRAME_EVERY = FPS * 2;       // un cuadro clave cada 2 s
+const MAX_IN_FLIGHT = 4;              // cuadros capturados pendientes antes de pausar el video
+const REALTIME_DETECT_MAX_W = 640;
+const REALTIME_PREROLL_MS = 800;      // modo compatible: tiempo para que arranque el codificador
+const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+const AUDIO_DECODE_MAX_BYTES = (IS_MOBILE ? 200 : 600) * 1024 * 1024;
+
+const caps = {
+  secure: window.isSecureContext,
+  webcodecs: typeof VideoEncoder === 'function' && typeof VideoFrame === 'function',
+  audioEncoder: typeof AudioEncoder === 'function' && typeof AudioData === 'function',
+  rvfc: typeof HTMLVideoElement !== 'undefined' && 'requestVideoFrameCallback' in HTMLVideoElement.prototype,
+  mediaRecorder: typeof MediaRecorder === 'function'
+    && typeof HTMLCanvasElement.prototype.captureStream === 'function',
+};
+
+/* =================================================================== utilidades */
+
+const $ = (sel) => document.querySelector(sel);
+
+const el = {
+  engineStatus: $('#engine-status'),
+  offlineStatus: $('#offline-status'),
+  stepper: $('#stepper'),
+  steps: [1, 2, 3, 4, 5].map((n) => $(`#step-${n}`)),
+  // paso 1
+  faceInput: $('#face-input'),
+  facePreview: $('#face-preview'),
+  faceImg: $('#face-img'),
+  faceCutout: $('#face-cutout'),
+  faceMsg: $('#face-msg'),
+  faceNext: $('#face-next'),
+  // paso 2
+  videoInput: $('#video-input'),
+  videoPreview: $('#video-preview'),
+  videoEl: $('#video-el'),
+  videoInfo: $('#video-info'),
+  videoMsg: $('#video-msg'),
+  videoBack: $('#video-back'),
+  videoNext: $('#video-next'),
+  // paso 3
+  consentBoxes: ['#c-face', '#c-video', '#c-use', '#c-label'].map((s) => $(s)),
+  optWatermark: $('#opt-watermark'),
+  modeInfo: $('#mode-info'),
+  consentBack: $('#consent-back'),
+  consentNext: $('#consent-next'),
+  // paso 4
+  jobSummary: $('#job-summary'),
+  processIdle: $('#process-idle'),
+  processRunning: $('#process-running'),
+  processBack: $('#process-back'),
+  processStart: $('#process-start'),
+  processCancel: $('#process-cancel'),
+  processMsg: $('#process-msg'),
+  progress: $('#progress'),
+  progressPct: $('#progress-pct'),
+  progressDetail: $('#progress-detail'),
+  progressSr: $('#progress-sr'),
+  outCanvas: $('#out-canvas'),
+  sourceHolder: $('#source-holder'),
+  // paso 5
+  resultVideo: $('#result-video'),
+  resultInfo: $('#result-info'),
+  resultMsg: $('#result-msg'),
+  downloadLink: $('#download-link'),
+  shareBtn: $('#share-btn'),
+  againVideo: $('#again-video'),
+  restart: $('#restart'),
+  // actualización
+  updateBanner: $('#update-banner'),
+  updateBtn: $('#update-btn'),
+};
+
+const outCtx = el.outCanvas.getContext('2d', { alpha: false });
+
+function codedError(code, message, cause) {
+  const err = new Error(message);
+  err.code = code;
+  if (cause) err.cause = cause;
+  return err;
+}
+
+function abortError() {
+  return new DOMException('Proceso cancelado', 'AbortError');
+}
+
+function checkAbort(signal) {
+  if (signal && signal.aborted) throw signal.reason || abortError();
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+function wrapAngle(a) {
+  while (a > Math.PI) a -= 2 * Math.PI;
+  while (a < -Math.PI) a += 2 * Math.PI;
+  return a;
+}
+
+const nf1 = new Intl.NumberFormat('es', { maximumFractionDigits: 1 });
+const nf0 = new Intl.NumberFormat('es', { maximumFractionDigits: 0 });
+
+function fmtDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h) return `${h} h ${m} min`;
+  if (m) return `${m} min ${String(sec).padStart(2, '0')} s`;
+  return `${sec} s`;
+}
+
+function fmtBytes(bytes) {
+  if (bytes < 1024 * 1024) return `${nf0.format(bytes / 1024)} KB`;
+  if (bytes < 1024 ** 3) return `${nf1.format(bytes / 1024 / 1024)} MB`;
+  return `${nf1.format(bytes / 1024 ** 3)} GB`;
+}
+
+function fileStamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+}
+
+function showMsg(box, kind, content) {
+  box.className = `msg${kind && kind !== 'info' ? ` msg-${kind}` : ''}`;
+  box.replaceChildren();
+  for (const text of Array.isArray(content) ? content : [content]) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    box.append(p);
+  }
+  box.hidden = false;
+}
+
+function hideMsg(box) {
+  box.hidden = true;
+  box.replaceChildren();
+}
+
+function fillInfo(dl, rows) {
+  dl.replaceChildren();
+  for (const [k, v] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = k;
+    const dd = document.createElement('dd');
+    dd.textContent = v;
+    dl.append(dt, dd);
+  }
+}
+
+function waitEvent(target, okEvent, { errorEvent = 'error', errorCode = 'VIDEO_DECODE', timeout = 0, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    let timer = 0;
+    const done = (fn, arg) => {
+      target.removeEventListener(okEvent, onOk);
+      if (errorEvent) target.removeEventListener(errorEvent, onErr);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      clearTimeout(timer);
+      fn(arg);
+    };
+    const onOk = (e) => done(resolve, e);
+    const onErr = (e) => done(reject, e instanceof Event ? codedError(errorCode, `Evento de error: ${e.type}`) : e);
+    const onAbort = () => done(reject, signal.reason || abortError());
+    target.addEventListener(okEvent, onOk);
+    if (errorEvent) target.addEventListener(errorEvent, onErr);
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort);
+    }
+    if (timeout) timer = setTimeout(() => done(reject, codedError('TIMEOUT', 'Tiempo de espera agotado.')), timeout);
+  });
+}
+
+function isMemoryError(e) {
+  const msg = String((e && e.message) || e || '');
+  return (e && (e.name === 'QuotaExceededError' || e instanceof RangeError))
+    || /out of memory|memory|allocation|alloc/i.test(msg);
+}
+
+function friendlyError(e) {
+  const code = e && e.code;
+  const name = e && e.name;
+  const msg = String((e && e.message) || e || '');
+  switch (code) {
+    case 'MODEL_MISSING':
+      return 'No se encontró el modelo de detección (models/face_landmarker.task). Ejecuta el script scripts/descargar-dependencias y vuelve a publicar la app.';
+    case 'VENDOR_MISSING':
+      return 'Faltan las librerías locales en vendor/. Ejecuta el script scripts/descargar-dependencias y vuelve a publicar la app.';
+    case 'ENGINE_INIT':
+      return 'No se pudo iniciar el detector de rostros en este navegador. Prueba con una versión reciente de Chrome, Edge o Safari.';
+    case 'NO_FACE':
+      return 'No se detectó ningún rostro en la imagen. Usa una foto frontal, nítida y con buena luz, donde la cara se vea completa.';
+    case 'IMAGE_FORMAT':
+      return 'Formato de imagen no soportado. Usa un archivo JPG, PNG o WebP.';
+    case 'VIDEO_FORMAT':
+    case 'VIDEO_DECODE':
+      return 'Este navegador no puede leer el video (formato o códec no soportado). Prueba con un MP4 en H.264. En iPhone: Ajustes › Cámara › Formatos › «Más compatible».';
+    case 'TOO_LONG':
+      return msg;
+    case 'NO_FRAMES':
+      return 'No se pudo leer ningún cuadro del video. Puede estar dañado o usar un códec no soportado.';
+    case 'VIDEO_STALL':
+      return 'El video dejó de avanzar durante el procesamiento. Puede estar dañado; prueba con otro archivo.';
+    case 'UNSUPPORTED':
+      return 'Este navegador no puede generar video (faltan WebCodecs y MediaRecorder). Usa una versión reciente de Chrome, Edge o Safari.';
+    default:
+      break;
+  }
+  if (name === 'AbortError') return 'Proceso cancelado.';
+  if (isMemoryError(e)) {
+    return 'Memoria insuficiente para procesar este video. Cierra otras pestañas o aplicaciones, o prueba con un video más corto o de menor resolución.';
+  }
+  if (name === 'NotSupportedError') return 'Formato no soportado por este navegador.';
+  if (name === 'EncodingError' || name === 'OperationError') {
+    return 'Falló la codificación del video en este dispositivo. Vuelve a intentarlo o usa otro navegador (se recomiendan Chrome o Edge).';
+  }
+  return `Ocurrió un error inesperado: ${msg}`;
+}
+
+/* ---------------------------------------------------- URLs de blobs (se liberan siempre) */
+
+const liveUrls = new Set();
+
+function makeUrl(blob) {
+  const url = URL.createObjectURL(blob);
+  liveUrls.add(url);
+  return url;
+}
+
+function freeUrl(url) {
+  if (!url) return;
+  URL.revokeObjectURL(url);
+  liveUrls.delete(url);
+}
+
+window.addEventListener('pagehide', () => {
+  for (const url of liveUrls) URL.revokeObjectURL(url);
+  liveUrls.clear();
+});
+
+/* =================================================================== estado */
+
+const state = {
+  step: 1,
+  face: null,     // rostro preparado
+  video: null,    // { file, url, duration, width, height }
+  plan: null,     // modo de salida calculado
+  planPromise: null,
+  job: null,      // trabajo en curso
+  result: null,   // { blob, url, filename, ... }
+};
+
+/* =================================================================== detector */
+
+class Detector {
+  constructor() {
+    this.worker = null;
+    this.engine = null;
+    this.kind = null;
+    this.info = null;
+    this.seq = 0;
+    this.pending = new Map();
+    this.broken = null;
+  }
+
+  canUseWorker() {
+    return typeof Worker === 'function' && typeof OffscreenCanvas === 'function' && typeof createImageBitmap === 'function';
+  }
+
+  async init() {
+    if (this.canUseWorker()) {
+      try {
+        this.info = await this.initWorker();
+        this.kind = 'worker';
+        return this.info;
+      } catch (e) {
+        this.terminateWorker(e);
+        if (e && (e.code === 'MODEL_MISSING' || e.code === 'VENDOR_MISSING')) throw e;
+        console.warn('[FaceOverlay] Worker no disponible; se usará el hilo principal.', e);
+      }
+    }
+    this.engine = createEngine();
+    this.info = await this.engine.init();
+    this.kind = 'main';
+    return this.info;
+  }
+
+  initWorker() {
+    return new Promise((resolve, reject) => {
+      let worker;
+      try {
+        worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module', name: 'faceoverlay-detector' });
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      this.worker = worker;
+      worker.onmessage = (ev) => this.onMessage(ev.data);
+      worker.onerror = (ev) => {
+        if (ev.preventDefault) ev.preventDefault();
+        const err = codedError('WORKER', ev.message || 'El Worker de detección falló.');
+        this.broken = err;
+        this.failPending(err);
+        reject(err);
+      };
+      this.post('init').then((msg) => {
+        if (msg.ok) resolve(msg.result);
+        else reject(codedError(msg.error.code, msg.error.message));
+      }, reject);
+    });
+  }
+
+  terminateWorker(reason) {
+    if (this.worker) this.worker.terminate();
+    this.worker = null;
+    this.failPending(reason || codedError('WORKER', 'Worker detenido.'));
+  }
+
+  failPending(err) {
+    for (const p of this.pending.values()) p.reject(err);
+    this.pending.clear();
+  }
+
+  post(type, payload = {}, transfer = []) {
+    if (this.broken) return Promise.reject(this.broken);
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.worker.postMessage({ id, type, ...payload }, transfer);
+    });
+  }
+
+  onMessage(msg) {
+    const p = this.pending.get(msg.id);
+    if (!p) return;
+    this.pending.delete(msg.id);
+    p.resolve(msg);
+  }
+
+  /** Detecta en la foto (modo IMAGE). Consume el bitmap. */
+  async detectImage(bitmap) {
+    if (this.worker) {
+      const msg = await this.post('image', { bitmap }, [bitmap]);
+      if (!msg.ok) throw codedError(msg.error.code, msg.error.message);
+      return msg.result;
+    }
+    try {
+      return await this.engine.detectImage(bitmap);
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  /**
+   * Detecta en un cuadro (modo VIDEO). Si returnBitmap es true devuelve el bitmap
+   * para dibujarlo; si no, lo cierra. Nunca rechaza por un fallo de un solo cuadro.
+   */
+  async detectVideo(bitmap, ts, returnBitmap) {
+    if (this.worker) {
+      const msg = await this.post('video', { bitmap, ts, returnBitmap }, [bitmap]);
+      return {
+        result: msg.ok ? msg.result : { found: false },
+        bitmap: msg.bitmap || null,
+        error: msg.ok ? null : msg.error,
+      };
+    }
+    let result = { found: false };
+    let error = null;
+    try {
+      result = await this.engine.detectVideo(bitmap, ts);
+    } catch (e) {
+      error = e;
+    }
+    if (!returnBitmap) bitmap.close();
+    return { result, bitmap: returnBitmap ? bitmap : null, error };
+  }
+
+  async resetVideo() {
+    if (this.worker) {
+      const msg = await this.post('reset');
+      if (!msg.ok) throw codedError(msg.error.code, msg.error.message);
+      return;
+    }
+    await this.engine.resetVideo();
+  }
+}
+
+const detector = new Detector();
+const detectorReady = detector.init();
+
+detectorReady.then((info) => {
+  const where = detector.kind === 'worker' ? 'Web Worker' : 'hilo principal';
+  el.engineStatus.textContent = `Detector de rostros listo (${info.delegate === 'GPU' ? 'GPU' : 'CPU'} · ${where}). Todo se procesa en tu dispositivo.`;
+  el.engineStatus.classList.add('ready');
+}, (e) => {
+  console.error(e);
+  el.engineStatus.textContent = friendlyError(e);
+  el.engineStatus.classList.add('error');
+});
+
+let muxerLibPromise = null;
+function loadMuxerLib() {
+  if (!muxerLibPromise) {
+    muxerLibPromise = import('./vendor/mp4-muxer/mp4-muxer.mjs').catch((e) => {
+      muxerLibPromise = null;
+      throw codedError('VENDOR_MISSING', 'No se encontró mp4-muxer en vendor/.', e);
+    });
+  }
+  return muxerLibPromise;
+}
+
+/* =================================================================== navegación por pasos */
+
+function goTo(step, focus = true) {
+  state.step = step;
+  el.steps.forEach((section, i) => { section.hidden = i + 1 !== step; });
+  for (const li of el.stepper.children) {
+    const n = Number(li.dataset.step);
+    li.classList.toggle('done', n < step);
+    li.classList.toggle('current', n === step);
+    if (n === step) li.setAttribute('aria-current', 'step');
+    else li.removeAttribute('aria-current');
+  }
+  if (!focus) return;
+  window.scrollTo({ top: 0, behavior: 'auto' });
+  el.steps[step - 1].querySelector('h2').focus({ preventScroll: true });
+}
+
+/* =================================================================== paso 1: rostro */
+
+const IMAGE_TYPES = /^image\/(jpeg|png|webp)$/;
+const IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
+
+function clearFace() {
+  if (state.face) freeUrl(state.face.url);
+  state.face = null;
+  el.faceImg.removeAttribute('src');
+  el.facePreview.hidden = true;
+  el.faceNext.disabled = true;
+  hideMsg(el.faceMsg);
+}
+
+let faceToken = 0;
+
+async function handleFaceFile(file) {
+  clearFace();
+  const token = ++faceToken;
+  if (!file) return;
+  if (!IMAGE_TYPES.test(file.type) && !IMAGE_EXT.test(file.name)) {
+    showMsg(el.faceMsg, 'error', friendlyError(codedError('IMAGE_FORMAT')));
+    el.faceInput.value = '';
+    return;
+  }
+  showMsg(el.faceMsg, 'info', 'Analizando la imagen…');
+  const url = makeUrl(file);
+  try {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+    try {
+      await img.decode();
+    } catch (e) {
+      throw codedError('IMAGE_FORMAT', 'No se pudo leer la imagen.', e);
+    }
+    if (token !== faceToken) { freeUrl(url); return; }
+    el.faceImg.src = url;
+    el.facePreview.hidden = false;
+    showMsg(el.faceMsg, 'info', 'Buscando el rostro…');
+    await detectorReady;
+    const face = await prepareFace(img, url);
+    if (token !== faceToken) { freeUrl(url); return; }
+    state.face = face;
+
+    el.faceCutout.width = face.width;
+    el.faceCutout.height = face.height;
+    el.faceCutout.getContext('2d').drawImage(face.canvas, 0, 0);
+
+    const lines = ['Rostro detectado. Este recorte se superpondrá en el video.', ...face.warnings];
+    showMsg(el.faceMsg, face.warnings.length ? 'warn' : 'ok', lines);
+    el.faceNext.disabled = false;
+  } catch (e) {
+    freeUrl(url);
+    if (token !== faceToken) return;
+    console.error(e);
+    el.faceImg.removeAttribute('src');
+    el.facePreview.hidden = true;
+    el.faceInput.value = '';
+    showMsg(el.faceMsg, 'error', friendlyError(e));
+    state.face = null;
+  }
+}
+
+/**
+ * Detecta el rostro una sola vez, lo recorta con la máscara del óvalo facial con bordes
+ * difuminados y guarda los anclajes (ojos y boca) en coordenadas del recorte.
+ */
+async function prepareFace(img, url) {
+  const iw = img.naturalWidth;
+  const ih = img.naturalHeight;
+  if (!iw || !ih) throw codedError('IMAGE_FORMAT', 'Imagen vacía.');
+  const sc = Math.min(1, MAX_FACE_IMAGE_SIDE / Math.max(iw, ih));
+  const w = Math.max(1, Math.round(iw * sc));
+  const h = Math.max(1, Math.round(ih * sc));
+
+  const work = document.createElement('canvas');
+  work.width = w;
+  work.height = h;
+  const wctx = work.getContext('2d');
+  wctx.imageSmoothingQuality = 'high';
+  wctx.drawImage(img, 0, 0, w, h);
+
+  const bitmap = await createImageBitmap(work);
+  const res = await detector.detectImage(bitmap);
+  if (!res.found) throw codedError('NO_FACE', 'No se detectó un rostro.');
+
+  const L = res.landmarks;
+  const P = (i) => [L[2 * i] * w, L[2 * i + 1] * h];
+  const oval = FACE_OVAL.map(P);
+
+  // Rectángulo del óvalo con un pequeño margen
+  let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
+  for (const [x, y] of oval) {
+    x0 = Math.min(x0, x); y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+  }
+  const pad = 0.03 * Math.max(x1 - x0, y1 - y0) + 2;
+  const bx = Math.max(0, Math.floor(x0 - pad));
+  const by = Math.max(0, Math.floor(y0 - pad));
+  const bw = Math.min(w, Math.ceil(x1 + pad)) - bx;
+  const bh = Math.min(h, Math.ceil(y1 + pad)) - by;
+  const cs = Math.min(1, MAX_CUTOUT_SIDE / Math.max(bw, bh));
+  const cw = Math.max(8, Math.round(bw * cs));
+  const ch = Math.max(8, Math.round(bh * cs));
+  const toCut = ([x, y]) => [(x - bx) * cs, (y - by) * cs];
+
+  const cut = document.createElement('canvas');
+  cut.width = cw;
+  cut.height = ch;
+  const cctx = cut.getContext('2d', { willReadFrequently: true });
+  cctx.imageSmoothingQuality = 'high';
+  cctx.drawImage(work, bx, by, bw, bh, 0, 0, cw, ch);
+
+  // Máscara del óvalo facial con borde difuminado (feather de 8 a 15 px)
+  const feather = clamp(Math.round(0.03 * Math.max(cw, ch)), 8, 15);
+  const mask = buildFeatherMask(cw, ch, oval.map(toCut), feather);
+  cctx.globalCompositeOperation = 'destination-in';
+  cctx.drawImage(mask, 0, 0);
+  cctx.globalCompositeOperation = 'source-over';
+
+  const anchors = res.anchors.map(([x, y]) => toCut([x * w, y * h]));
+  const centroid = [
+    (anchors[0][0] + anchors[1][0] + anchors[2][0]) / 3,
+    (anchors[0][1] + anchors[1][1] + anchors[2][1]) / 3,
+  ];
+
+  // Avisos de calidad (no bloquean)
+  const warnings = [];
+  if (res.faces > 1) warnings.push(`Se detectaron ${res.faces} rostros; se usará el más grande.`);
+  const nose = P(LANDMARKS.noseTip);
+  const ca = P(LANDMARKS.cheekA);
+  const cb = P(LANDMARKS.cheekB);
+  const yaw = (nose[0] - ca[0]) / ((cb[0] - ca[0]) || 1);
+  if (yaw < 0.36 || yaw > 0.64) warnings.push('El rostro no parece frontal: el resultado será mejor con una foto mirando de frente a la cámara.');
+  if (res.mean) {
+    const luma = 0.299 * res.mean[0] + 0.587 * res.mean[1] + 0.114 * res.mean[2];
+    if (luma < 60) warnings.push('La imagen parece oscura: usa una foto con mejor luz.');
+    else if (luma > 220) warnings.push('La imagen parece sobreexpuesta: usa una foto con luz más suave.');
+  }
+  const eA = P(LANDMARKS.eyeA[0]);
+  const eB = P(LANDMARKS.eyeB[1]);
+  if (Math.hypot(eB[0] - eA[0], eB[1] - eA[1]) / sc < 50) warnings.push('El rostro es pequeño o de baja resolución: el resultado puede verse borroso.');
+
+  return {
+    url,
+    canvas: cut,
+    data: cctx.getImageData(0, 0, cw, ch),
+    width: cw,
+    height: ch,
+    anchors,
+    centroid,
+    mean: res.mean,
+    feather,
+    warnings,
+  };
+}
+
+/**
+ * Máscara con borde suave: se apilan N copias del óvalo, cada una encogida 1 px hacia
+ * el centro, sumando opacidad (modo "lighter"). El resultado es una rampa lineal de
+ * `feather` píxeles hacia dentro del borde. Funciona igual en todos los navegadores
+ * (no depende de ctx.filter, que Safari no implementa).
+ */
+function buildFeatherMask(w, h, poly, feather) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  let cx = 0; let cy = 0;
+  for (const [x, y] of poly) { cx += x; cy += y; }
+  cx /= poly.length;
+  cy /= poly.length;
+  const steps = Math.max(1, Math.round(feather));
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = `rgba(255,255,255,${1 / steps})`;
+  for (let i = 0; i < steps; i++) {
+    const inset = (i / steps) * feather;
+    ctx.beginPath();
+    poly.forEach(([x, y], k) => {
+      const dx = x - cx;
+      const dy = y - cy;
+      const d = Math.hypot(dx, dy) || 1;
+      const f = Math.max(0, (d - inset) / d);
+      const px = cx + dx * f;
+      const py = cy + dy * f;
+      if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.fill();
+  }
+  return c;
+}
+
+/* =================================================================== paso 2: video */
+
+const VIDEO_TYPES = /^video\/(mp4|webm|quicktime|x-m4v)$/;
+const VIDEO_EXT = /\.(mp4|m4v|webm|mov)$/i;
+
+function clearVideo() {
+  if (state.video) freeUrl(state.video.url);
+  state.video = null;
+  state.plan = null;
+  state.planPromise = null;
+  el.videoEl.removeAttribute('src');
+  el.videoEl.load();
+  el.videoPreview.hidden = true;
+  el.videoNext.disabled = true;
+  hideMsg(el.videoMsg);
+  for (const box of el.consentBoxes) box.checked = false;
+  updateConsent();
+}
+
+async function ensureDuration(video) {
+  if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
+  // Algunos WebM no declaran duración: se fuerza al navegador a calcularla.
+  try {
+    video.currentTime = 1e101;
+    await waitEvent(video, 'durationchange', { timeout: 8000 });
+  } catch { /* se intenta igualmente */ }
+  const d = video.duration;
+  video.currentTime = 0;
+  return d;
+}
+
+let videoToken = 0;
+
+async function handleVideoFile(file) {
+  clearVideo();
+  const token = ++videoToken;
+  if (!file) return;
+  if (!VIDEO_TYPES.test(file.type) && !VIDEO_EXT.test(file.name)) {
+    showMsg(el.videoMsg, 'error', 'Formato no soportado. Elige un video MP4, WebM o MOV.');
+    el.videoInput.value = '';
+    return;
+  }
+  showMsg(el.videoMsg, 'info', 'Leyendo el video…');
+  const url = makeUrl(file);
+  const v = el.videoEl;
+  try {
+    v.preload = 'auto';
+    v.src = url;
+    try {
+      await waitEvent(v, 'loadedmetadata', { timeout: 20000 });
+    } catch (e) {
+      throw codedError('VIDEO_FORMAT', 'No se pudieron leer los metadatos del video.', e);
+    }
+    const duration = await ensureDuration(v);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      throw codedError('VIDEO_FORMAT', 'No se pudo determinar la duración del video.');
+    }
+    if (duration > MAX_DURATION_S + DURATION_TOLERANCE_S) {
+      throw codedError('TOO_LONG', `El video dura ${fmtDuration(duration)}. El máximo permitido es de 10 minutos: recórtalo e inténtalo de nuevo.`);
+    }
+    if (!v.videoWidth || !v.videoHeight) {
+      throw codedError('VIDEO_FORMAT', 'El archivo no contiene una pista de video legible.');
+    }
+    // Comprueba que el primer cuadro se puede decodificar (p. ej. HEVC no soportado).
+    // En iOS el navegador puede no cargar datos hasta reproducir: el tiempo de espera no es un error.
+    if (v.readyState < 2) {
+      try {
+        await waitEvent(v, 'loadeddata', { timeout: 5000 });
+      } catch (e) {
+        if (!(e && e.code === 'TIMEOUT')) throw codedError('VIDEO_DECODE', 'No se pudo decodificar el video.', e);
+      }
+    }
+
+    if (token !== videoToken) { freeUrl(url); return; }
+    const video = { file, url, duration, width: v.videoWidth, height: v.videoHeight };
+    state.video = video;
+    el.videoPreview.hidden = false;
+    fillInfo(el.videoInfo, [
+      ['Archivo', file.name],
+      ['Duración', fmtDuration(duration)],
+      ['Resolución', `${v.videoWidth}×${v.videoHeight}`],
+      ['Tamaño', fmtBytes(file.size)],
+      ['Salida', `${OUT_W}×${OUT_H} · ${FPS} fps`],
+    ]);
+    hideMsg(el.videoMsg);
+    el.videoNext.disabled = false;
+    // Se adelanta el cálculo del modo de salida.
+    state.planPromise = computePlan(video).then((plan) => {
+      if (state.video === video) state.plan = plan;
+      return plan;
+    });
+  } catch (e) {
+    freeUrl(url);
+    if (token !== videoToken) return;
+    console.error(e);
+    v.removeAttribute('src');
+    v.load();
+    el.videoPreview.hidden = true;
+    el.videoInput.value = '';
+    showMsg(el.videoMsg, 'error', friendlyError(e));
+  }
+}
+
+/* =================================================================== paso 3: consentimiento y plan */
+
+function updateConsent() {
+  const all = el.consentBoxes.every((b) => b.checked);
+  el.consentNext.disabled = !(all && state.plan && state.plan.mode);
+}
+
+async function pickVideoEncoderConfig() {
+  const base = {
+    width: OUT_W,
+    height: OUT_H,
+    bitrate: VIDEO_BITRATE,
+    framerate: FPS,
+    latencyMode: 'quality',
+    avc: { format: 'avc' },
+  };
+  for (const codec of ['avc1.640028', 'avc1.4d0028', 'avc1.42e028', 'avc1.42001f']) {
+    try {
+      const { supported, config } = await VideoEncoder.isConfigSupported({ ...base, codec });
+      if (supported) return { ...base, ...(config || {}), codec };
+    } catch { /* se prueba el siguiente */ }
+  }
+  return null;
+}
+
+async function pickAudioEncoderConfig(channels, sampleRate) {
+  if (!caps.audioEncoder) return null;
+  const candidates = [
+    { codec: 'mp4a.40.2', muxCodec: 'aac', label: 'AAC' },
+    { codec: 'opus', muxCodec: 'opus', label: 'Opus' },
+  ];
+  for (const c of candidates) {
+    const config = { codec: c.codec, sampleRate, numberOfChannels: channels, bitrate: AUDIO_BITRATE };
+    try {
+      const r = await AudioEncoder.isConfigSupported(config);
+      if (r.supported) return { config: r.config || config, muxCodec: c.muxCodec, label: c.label };
+    } catch { /* siguiente */ }
+  }
+  return null;
+}
+
+function pickRecorderMime() {
+  const candidates = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4',
+  ];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+/** Decide cómo conservar el audio en el modo WebCodecs. */
+async function planAudio(file) {
+  let movie = null;
+  try {
+    movie = await parseMp4(file);
+  } catch (e) {
+    console.warn('[FaceOverlay] No se pudo analizar el contenedor:', e);
+  }
+  if (movie && !movie.fragmented) {
+    if (!movie.audio) return { kind: 'none', note: 'El video no tiene pista de audio.' };
+    if (movie.audio.codec === 'aac' && movie.audio.n > 0) return { kind: 'copy', track: movie.audio };
+  }
+  const enc = await pickAudioEncoderConfig(2, 48000);
+  if (!enc) return { kind: 'realtime', note: 'Este navegador no puede recodificar el audio de este video con WebCodecs.' };
+  if (file.size > AUDIO_DECODE_MAX_BYTES) {
+    return { kind: 'realtime', note: `El archivo (${fmtBytes(file.size)}) es demasiado grande para extraer su audio en memoria.` };
+  }
+  return { kind: 'decode', label: enc.label };
+}
+
+async function computePlan(video) {
+  const notes = [];
+  if (!caps.secure) {
+    notes.push('La página no se abrió con HTTPS ni desde localhost: WebCodecs y el uso sin conexión no están disponibles.');
+  }
+  let videoConfig = null;
+  if (caps.secure && caps.webcodecs && caps.rvfc) videoConfig = await pickVideoEncoderConfig();
+
+  if (videoConfig) {
+    let audio = await planAudio(video.file);
+    if (audio.kind === 'realtime') {
+      if (caps.mediaRecorder) {
+        notes.push(`${audio.note} Se usará el modo compatible en tiempo real para conservar el audio original.`);
+        return { mode: 'realtime', audio: { kind: 'stream' }, recorderMime: pickRecorderMime(), notes };
+      }
+      audio = { kind: 'none', note: `${audio.note} El resultado no tendrá sonido.` };
+    }
+    return { mode: 'webcodecs', videoConfig, audio, notes };
+  }
+  if (caps.mediaRecorder) {
+    notes.push('Este navegador no admite la codificación H.264 con WebCodecs: se usará el modo compatible, que reproduce el video en tiempo real mientras lo graba.');
+    return { mode: 'realtime', audio: { kind: 'stream' }, recorderMime: pickRecorderMime(), notes };
+  }
+  return { mode: null, notes, error: codedError('UNSUPPORTED', 'Sin WebCodecs ni MediaRecorder.') };
+}
+
+function describePlan(plan) {
+  if (!plan.mode) return friendlyError(plan.error);
+  if (plan.mode === 'webcodecs') {
+    const audio = {
+      copy: 'se copia el audio AAC original sin recomprimir',
+      decode: `el audio se recodifica a ${plan.audio.label || 'AAC'}`,
+      none: 'sin audio',
+    }[plan.audio.kind];
+    return `Modo principal: MP4 (H.264) generado cuadro por cuadro con WebCodecs; ${audio}.`;
+  }
+  const ext = plan.recorderMime && plan.recorderMime.startsWith('video/mp4') ? 'MP4' : 'WebM';
+  return `Modo compatible: el video se reproduce en tiempo real y se graba con MediaRecorder (${ext}, con el audio original).`;
+}
+
+async function enterConsentStep() {
+  goTo(3);
+  el.modeInfo.textContent = 'Comprobando la compatibilidad de este navegador…';
+  updateConsent();
+  try {
+    await state.planPromise;
+    const plan = state.plan;
+    if (!plan) return;
+    el.modeInfo.textContent = [describePlan(plan), ...plan.notes].join(' ');
+  } catch (e) {
+    console.error(e);
+    el.modeInfo.textContent = friendlyError(e);
+  }
+  updateConsent();
+}
+
+/* =================================================================== paso 4: resumen */
+
+function enterProcessStep() {
+  const plan = state.plan;
+  const v = state.video;
+  const audioText = plan.mode === 'realtime'
+    ? 'Audio original (grabado en tiempo real)'
+    : { copy: 'AAC original, sin recomprimir', decode: `Recodificado a ${plan.audio.label || 'AAC'}`, none: 'Sin audio' }[plan.audio.kind];
+  fillInfo(el.jobSummary, [
+    ['Video', v.file.name],
+    ['Duración', fmtDuration(v.duration)],
+    ['Salida', `${OUT_W}×${OUT_H} · ${FPS} fps`],
+    ['Modo', plan.mode === 'webcodecs' ? 'WebCodecs (cuadro por cuadro)' : 'Compatible (tiempo real)'],
+    ['Audio', audioText],
+    ['Marca visible', el.optWatermark.checked ? 'Sí' : 'No'],
+  ]);
+  hideMsg(el.processMsg);
+  goTo(4);
+}
+
+/* =================================================================== composición */
+
+/** Transformación de similitud (mínimos cuadrados) que lleva los puntos src a dst. */
+function estimateSimilarity(src, dst) {
+  const n = src.length;
+  let psx = 0; let psy = 0; let qsx = 0; let qsy = 0;
+  for (let i = 0; i < n; i++) {
+    psx += src[i][0]; psy += src[i][1];
+    qsx += dst[i][0]; qsy += dst[i][1];
+  }
+  psx /= n; psy /= n; qsx /= n; qsy /= n;
+  let a = 0; let b = 0; let norm = 0;
+  for (let i = 0; i < n; i++) {
+    const px = src[i][0] - psx; const py = src[i][1] - psy;
+    const qx = dst[i][0] - qsx; const qy = dst[i][1] - qsy;
+    a += px * qx + py * qy;
+    b += px * qy - py * qx;
+    norm += px * px + py * py;
+  }
+  const s = norm > 0 ? Math.hypot(a, b) / norm : 1;
+  return { cx: qsx, cy: qsy, s, th: Math.atan2(b, a) };
+}
+
+function fitRect(w, h) {
+  const s = Math.min(OUT_W / w, OUT_H / h);
+  const dw = Math.max(2, Math.round(w * s));
+  const dh = Math.max(2, Math.round(h * s));
+  return { x: Math.floor((OUT_W - dw) / 2), y: Math.floor((OUT_H - dh) / 2), w: dw, h: dh };
+}
+
+function anchorsToCanvas(anchors, rect) {
+  return anchors.map(([x, y]) => [rect.x + x * rect.w, rect.y + y * rect.h]);
+}
+
+function drawWatermark(ctx) {
+  ctx.save();
+  ctx.font = '600 22px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'bottom';
+  ctx.shadowColor = 'rgba(0,0,0,0.75)';
+  ctx.shadowBlur = 4;
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.fillText('Editado con IA', OUT_W - 18, OUT_H - 14);
+  ctx.restore();
+}
+
+class Compositor {
+  constructor(face) {
+    this.face = face;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = face.width;
+    this.canvas.height = face.height;
+    this.ctx = this.canvas.getContext('2d');
+    this.ctx.drawImage(face.canvas, 0, 0);
+    this.out = this.ctx.createImageData(face.width, face.height);
+    this.gain = [1, 1, 1];
+    this.applied = [1, 1, 1];
+    this.pose = null;
+    this.missed = Infinity;
+    this.stats = { frames: 0, drawn: 0 };
+  }
+
+  /** anchors en coordenadas del lienzo de salida, o null si no se detectó cara. */
+  update(anchors, mean) {
+    if (anchors) {
+      const m = estimateSimilarity(this.face.anchors, anchors);
+      if (!this.pose || this.missed > HOLD_FRAMES) {
+        this.pose = m;
+      } else {
+        const p = this.pose;
+        p.cx += SMOOTH_ALPHA * (m.cx - p.cx);
+        p.cy += SMOOTH_ALPHA * (m.cy - p.cy);
+        p.s += SMOOTH_ALPHA * (m.s - p.s);
+        p.th += SMOOTH_ALPHA * wrapAngle(m.th - p.th);
+      }
+      this.missed = 0;
+      if (mean && this.face.mean) {
+        for (let c = 0; c < 3; c++) {
+          const raw = clamp(mean[c] / Math.max(8, this.face.mean[c]), 0.55, 1.8);
+          const target = 1 + COLOR_STRENGTH * (raw - 1);
+          this.gain[c] += COLOR_ALPHA * (target - this.gain[c]);
+        }
+      }
+    } else {
+      this.missed++;
+    }
+  }
+
+  get active() {
+    return !!this.pose && this.missed <= HOLD_FRAMES;
+  }
+
+  /** Aplica la ganancia de color por canal al recorte (solo si cambió). */
+  recolor() {
+    const g = this.gain;
+    const a = this.applied;
+    if (Math.abs(g[0] - a[0]) < 0.008 && Math.abs(g[1] - a[1]) < 0.008 && Math.abs(g[2] - a[2]) < 0.008) return;
+    const lut = [new Uint8ClampedArray(256), new Uint8ClampedArray(256), new Uint8ClampedArray(256)];
+    for (let v = 0; v < 256; v++) {
+      lut[0][v] = v * g[0];
+      lut[1][v] = v * g[1];
+      lut[2][v] = v * g[2];
+    }
+    const src = this.face.data.data;
+    const dst = this.out.data;
+    const [lr, lg, lb] = lut;
+    for (let i = 0; i < src.length; i += 4) {
+      dst[i] = lr[src[i]];
+      dst[i + 1] = lg[src[i + 1]];
+      dst[i + 2] = lb[src[i + 2]];
+      dst[i + 3] = src[i + 3];
+    }
+    this.ctx.putImageData(this.out, 0, 0);
+    this.applied = [g[0], g[1], g[2]];
+  }
+
+  draw(ctx) {
+    this.stats.frames++;
+    if (!this.active) return false;
+    this.recolor();
+    const { cx, cy, s, th } = this.pose;
+    const [px, py] = this.face.centroid;
+    const c = Math.cos(th) * s;
+    const n = Math.sin(th) * s;
+    ctx.save();
+    ctx.setTransform(c, n, -n, c, cx - (c * px - n * py), cy - (n * px + c * py));
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(this.canvas, 0, 0);
+    ctx.restore();
+    this.stats.drawn++;
+    return true;
+  }
+}
+
+/* =================================================================== salida en memoria */
+
+/**
+ * Recibe los datos del muxer (posición + bytes) como Blobs. Los navegadores pueden
+ * paginar Blobs grandes a disco, lo que evita un único ArrayBuffer gigante.
+ * Admite reescrituras (mp4-muxer corrige la cabecera "mdat" al final).
+ */
+class BlobSink {
+  constructor() {
+    this.parts = [];
+    this.end = 0;
+  }
+
+  write(data, position) {
+    const size = data.byteLength;
+    if (position === this.end) {
+      this.parts.push({ start: position, size, blob: new Blob([data]) });
+      this.end += size;
+      return;
+    }
+    if (position > this.end) {
+      this.parts.push({ start: this.end, size: position - this.end, blob: new Blob([new Uint8Array(position - this.end)]) });
+      this.parts.push({ start: position, size, blob: new Blob([data]) });
+      this.end = position + size;
+      return;
+    }
+    const wEnd = position + size;
+    const next = [];
+    for (const p of this.parts) {
+      const pEnd = p.start + p.size;
+      if (pEnd <= position || p.start >= wEnd) { next.push(p); continue; }
+      if (p.start < position) next.push({ start: p.start, size: position - p.start, blob: p.blob.slice(0, position - p.start) });
+      if (pEnd > wEnd) next.push({ start: wEnd, size: pEnd - wEnd, blob: p.blob.slice(wEnd - p.start) });
+    }
+    next.push({ start: position, size, blob: new Blob([data]) });
+    next.sort((x, y) => x.start - y.start);
+    this.parts = next;
+    this.end = Math.max(this.end, wEnd);
+  }
+
+  toBlob(type) {
+    return new Blob(this.parts.map((p) => p.blob), { type });
+  }
+}
+
+/* =================================================================== audio: lectura mínima de MP4/MOV */
+
+async function readBytes(file, start, end) {
+  return new Uint8Array(await file.slice(start, end).arrayBuffer());
+}
+
+const u16 = (b, p) => (b[p] << 8) | b[p + 1];
+const u32 = (b, p) => ((b[p] << 24) >>> 0) + (b[p + 1] << 16) + (b[p + 2] << 8) + b[p + 3];
+const i32 = (b, p) => (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3];
+const u64 = (b, p) => u32(b, p) * 2 ** 32 + u32(b, p + 4);
+const i64 = (b, p) => i32(b, p) * 2 ** 32 + u32(b, p + 4);
+const fourcc = (b, p) => String.fromCharCode(b[p], b[p + 1], b[p + 2], b[p + 3]);
+
+function forEachBox(b, start, end, fn) {
+  let p = start;
+  while (p + 8 <= end) {
+    let size = u32(b, p);
+    const type = fourcc(b, p + 4);
+    let hdr = 8;
+    if (size === 1) {
+      if (p + 16 > end) break;
+      size = u64(b, p + 8);
+      hdr = 16;
+    } else if (size === 0) {
+      size = end - p;
+    }
+    if (size < hdr || p + size > end) break;
+    if (fn(type, p + hdr, p + size) === false) break;
+    p += size;
+  }
+}
+
+function findBox(b, start, end, path) {
+  let range = [start, end];
+  for (const t of path) {
+    let found = null;
+    forEachBox(b, range[0], range[1], (type, s, e) => {
+      if (type === t) { found = [s, e]; return false; }
+      return true;
+    });
+    if (!found) return null;
+    range = found;
+  }
+  return range;
+}
+
+/** Lee la caja "moov" (esté al principio o al final) sin cargar el archivo entero. */
+async function parseMp4(file) {
+  const size = file.size;
+  let pos = 0;
+  let first = true;
+  for (let guard = 0; pos + 8 <= size && guard < 100000; guard++) {
+    const h = await readBytes(file, pos, Math.min(size, pos + 16));
+    let boxSize = u32(h, 0);
+    const type = fourcc(h, 4);
+    let hdr = 8;
+    if (first) {
+      if (!/^(ftyp|moov|mdat|free|skip|wide|pnot|uuid)$/.test(type)) return null; // no es MP4/MOV
+      first = false;
+    }
+    if (boxSize === 1) { boxSize = u64(h, 8); hdr = 16; } else if (boxSize === 0) { boxSize = size - pos; }
+    if (boxSize < hdr) return null;
+    if (type === 'moov') {
+      if (boxSize > 128 * 1024 * 1024) throw new Error('Caja moov demasiado grande.');
+      const moov = await readBytes(file, pos, pos + boxSize);
+      return parseMovie(moov, hdr, file.size);
+    }
+    pos += boxSize;
+  }
+  return null;
+}
+
+function parseMovie(b, hdr, fileSize) {
+  let movieTimescale = 1000;
+  let fragmented = false;
+  const traks = [];
+  forEachBox(b, hdr, b.length, (type, s, e) => {
+    if (type === 'mvhd') movieTimescale = b[s] === 1 ? u32(b, s + 20) : u32(b, s + 12);
+    else if (type === 'mvex') fragmented = true;
+    else if (type === 'trak') traks.push([s, e]);
+    return true;
+  });
+  let audio = null;
+  for (const [s, e] of traks) {
+    const t = parseAudioTrak(b, s, e, movieTimescale, fileSize);
+    if (t) { audio = t; break; }
+  }
+  return { fragmented, audio };
+}
+
+function parseEsds(b, start, end) {
+  let p = start + 4; // versión y flags
+  const readDesc = () => {
+    const tag = b[p++];
+    let len = 0;
+    for (let i = 0; i < 4; i++) {
+      const v = b[p++];
+      len = (len << 7) | (v & 0x7f);
+      if (!(v & 0x80)) break;
+    }
+    return { tag, len };
+  };
+  let d = readDesc();
+  if (d.tag !== 0x03) return null;
+  p += 2; // ES_ID
+  const flags = b[p++];
+  if (flags & 0x80) p += 2;
+  if (flags & 0x40) p += 1 + b[p];
+  if (flags & 0x20) p += 2;
+  d = readDesc();
+  if (d.tag !== 0x04) return null;
+  const oti = b[p];
+  p += 13;
+  if (p >= end) return { oti, asc: null };
+  d = readDesc();
+  if (d.tag !== 0x05 || p + d.len > end) return { oti, asc: null };
+  return { oti, asc: b.slice(p, p + d.len) };
+}
+
+function parseAsc(asc) {
+  const rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+  const aot = asc[0] >> 3;
+  const fi = ((asc[0] & 0x07) << 1) | (asc[1] >> 7);
+  let sampleRate = rates[fi] || 0;
+  let channels = (asc[1] >> 3) & 0x0f;
+  if (fi === 15 && asc.length >= 5) {
+    sampleRate = ((asc[1] & 0x7f) << 17) | (asc[2] << 9) | (asc[3] << 1) | (asc[4] >> 7);
+    channels = (asc[4] >> 3) & 0x0f;
+  }
+  return { aot, sampleRate, channels };
+}
+
+/** Devuelve la pista de audio con su tabla de muestras, o null si no es una pista de audio. */
+function parseAudioTrak(b, s, e, movieTimescale, fileSize) {
+  const mdia = findBox(b, s, e, ['mdia']);
+  if (!mdia) return null;
+  const hdlr = findBox(b, mdia[0], mdia[1], ['hdlr']);
+  if (!hdlr || fourcc(b, hdlr[0] + 8) !== 'soun') return null;
+  const mdhd = findBox(b, mdia[0], mdia[1], ['mdhd']);
+  const stbl = findBox(b, mdia[0], mdia[1], ['minf', 'stbl']);
+  if (!mdhd || !stbl) return { codec: 'other', n: 0 };
+  const timescale = b[mdhd[0]] === 1 ? u32(b, mdhd[0] + 20) : u32(b, mdhd[0] + 12);
+  const get = (t) => findBox(b, stbl[0], stbl[1], [t]);
+
+  // Descripción de la muestra
+  const stsd = get('stsd');
+  if (!stsd) return { codec: 'other', n: 0 };
+  const entry = stsd[0] + 8;
+  const entrySize = u32(b, entry);
+  const format = fourcc(b, entry + 4);
+  const es = entry + 8;
+  const entryEnd = Math.min(stsd[1], entry + entrySize);
+  const version = u16(b, es + 8);
+  let channels = u16(b, es + 16);
+  let sampleRate = u32(b, es + 24) >>> 16;
+  let childStart = es + 28;
+  if (version === 1) childStart += 16;
+  if (version === 2) {
+    const dv = new DataView(b.buffer, b.byteOffset);
+    sampleRate = Math.round(dv.getFloat64(es + 32));
+    channels = u32(b, es + 40);
+    childStart += 36;
+  }
+  let esds = findBox(b, childStart, entryEnd, ['esds']);
+  if (!esds) {
+    const wave = findBox(b, childStart, entryEnd, ['wave']);
+    if (wave) esds = findBox(b, wave[0], wave[1], ['esds']);
+  }
+  let codec = 'other';
+  let asc = null;
+  if (format === 'mp4a' && esds) {
+    const r = parseEsds(b, esds[0], esds[1]);
+    if (r && r.asc && r.asc.length >= 2 && [0x40, 0x66, 0x67, 0x68].includes(r.oti)) {
+      codec = 'aac';
+      asc = r.asc;
+    }
+  }
+
+  const stts = get('stts');
+  const stsc = get('stsc');
+  const stsz = get('stsz');
+  const stco = get('stco');
+  const co64 = get('co64');
+  if (!stts || !stsc || !stsz || !(stco || co64)) return { codec: 'other', n: 0 };
+
+  // Tamaños
+  const fixed = u32(b, stsz[0] + 4);
+  let n = u32(b, stsz[0] + 8);
+  const sizes = new Uint32Array(n);
+  for (let i = 0; i < n; i++) sizes[i] = fixed || u32(b, stsz[0] + 12 + 4 * i);
+
+  // Tiempos de decodificación y duraciones
+  const dts = new Float64Array(n);
+  const durs = new Uint32Array(n);
+  let k = 0;
+  let t = 0;
+  const sttsCount = u32(b, stts[0] + 4);
+  for (let j = 0; j < sttsCount && k < n; j++) {
+    const count = u32(b, stts[0] + 8 + 8 * j);
+    const delta = u32(b, stts[0] + 12 + 8 * j);
+    for (let c = 0; c < count && k < n; c++) { dts[k] = t; durs[k] = delta; t += delta; k++; }
+  }
+  for (; k < n; k++) { dts[k] = t; durs[k] = durs[k - 1] || 1024; t += durs[k]; }
+
+  // Posición de cada muestra en el archivo
+  const chunkCount = stco ? u32(b, stco[0] + 4) : u32(b, co64[0] + 4);
+  const chunkOffsets = new Float64Array(chunkCount);
+  for (let j = 0; j < chunkCount; j++) {
+    chunkOffsets[j] = stco ? u32(b, stco[0] + 8 + 4 * j) : u64(b, co64[0] + 8 + 8 * j);
+  }
+  const offsets = new Float64Array(n);
+  const scCount = u32(b, stsc[0] + 4);
+  let si = 0;
+  for (let ei = 0; ei < scCount && si < n; ei++) {
+    const firstChunk = u32(b, stsc[0] + 8 + 12 * ei);
+    const perChunk = u32(b, stsc[0] + 12 + 12 * ei);
+    const nextFirst = ei + 1 < scCount ? u32(b, stsc[0] + 8 + 12 * (ei + 1)) : chunkCount + 1;
+    for (let chunk = firstChunk; chunk < nextFirst && chunk <= chunkCount && si < n; chunk++) {
+      let off = chunkOffsets[chunk - 1];
+      for (let q = 0; q < perChunk && si < n; q++) { offsets[si] = off; off += sizes[si]; si++; }
+    }
+  }
+  n = Math.min(n, si);
+  while (n > 0 && offsets[n - 1] + sizes[n - 1] > fileSize) n--; // archivo truncado
+
+  // Lista de edición: retardo inicial y descarte del "priming" del codificador AAC
+  let delay = 0;
+  let mediaStart = 0;
+  const elst = findBox(b, s, e, ['edts', 'elst']);
+  if (elst) {
+    const v = b[elst[0]];
+    const count = u32(b, elst[0] + 4);
+    let p = elst[0] + 8;
+    for (let j = 0; j < count; j++) {
+      const segDur = v === 1 ? u64(b, p) : u32(b, p);
+      const mediaTime = v === 1 ? i64(b, p + 8) : i32(b, p + 4);
+      p += v === 1 ? 20 : 12;
+      if (mediaTime === -1) { delay += segDur / movieTimescale; continue; }
+      mediaStart = mediaTime;
+      break;
+    }
+  }
+
+  return { codec, format, asc, channels, sampleRate, timescale, n, sizes, offsets, dts, durs, delay, mediaStart };
+}
+
+/** Copia las muestras AAC originales al MP4 de salida, sin decodificar ni recomprimir. */
+class AacCopySource {
+  constructor(file, track) {
+    this.file = file;
+    this.t = track;
+    this.i = 0;
+    this.block = null;
+    this.muxer = null;
+    this.first = true;
+    this.lastTs = 0;
+    const a = parseAsc(track.asc);
+    this.sampleRate = track.sampleRate || a.sampleRate || track.timescale;
+    this.channels = track.channels || a.channels || 2;
+    this.meta = {
+      decoderConfig: {
+        codec: `mp4a.40.${a.aot || 2}`,
+        sampleRate: this.sampleRate,
+        numberOfChannels: this.channels,
+        description: track.asc,
+      },
+    };
+    this.label = 'AAC original';
+  }
+
+  get muxerConfig() {
+    return { codec: 'aac', numberOfChannels: this.channels, sampleRate: this.sampleRate };
+  }
+
+  attach(muxer) { this.muxer = muxer; }
+
+  timeOf(i) {
+    return (this.t.dts[i] - this.t.mediaStart) / this.t.timescale + this.t.delay;
+  }
+
+  async read(i) {
+    const t = this.t;
+    if (!this.block || i < this.block.first || i > this.block.last) {
+      const start = t.offsets[i];
+      let end = start + t.sizes[i];
+      let last = i;
+      while (last + 1 < t.n && t.offsets[last + 1] === end && end - start < 1 << 20) {
+        last++;
+        end += t.sizes[last];
+      }
+      this.block = { first: i, last, start, bytes: await readBytes(this.file, start, end) };
+    }
+    const off = t.offsets[i] - this.block.start;
+    return this.block.bytes.subarray(off, off + t.sizes[i]);
+  }
+
+  async pumpUntil(tSec) {
+    const t = this.t;
+    while (this.i < t.n) {
+      const i = this.i;
+      const start = this.timeOf(i);
+      if (start > tSec) break;
+      const dur = t.durs[i] / t.timescale;
+      if (start + dur > 1e-6) {
+        const data = await this.read(i);
+        const ts = Math.max(this.lastTs, Math.round(Math.max(0, start) * 1e6));
+        this.muxer.addAudioChunkRaw(data, 'key', ts, Math.round(dur * 1e6), this.first ? this.meta : undefined);
+        this.first = false;
+        this.lastTs = ts;
+      }
+      this.i++;
+    }
+  }
+
+  async finish() { await this.pumpUntil(Infinity); }
+
+  close() { this.block = null; }
+}
+
+/** Decodifica el audio (Web Audio) y lo vuelve a codificar con AudioEncoder (AAC u Opus). */
+class ReencodeAudioSource {
+  static async create(file, signal) {
+    let buffer = await file.arrayBuffer();
+    checkAbort(signal);
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) throw new Error('Web Audio no disponible.');
+    const ctx = new OAC(2, 48000, 48000);
+    const audioBuffer = await new Promise((resolve, reject) => {
+      const p = ctx.decodeAudioData(buffer, resolve, reject);
+      if (p && typeof p.then === 'function') p.then(resolve, reject);
+    });
+    buffer = null;
+    checkAbort(signal);
+    const channels = Math.min(2, audioBuffer.numberOfChannels);
+    const sel = await pickAudioEncoderConfig(channels, audioBuffer.sampleRate);
+    if (!sel) throw new Error('No hay un codificador de audio compatible.');
+    return new ReencodeAudioSource(audioBuffer, channels, sel);
+  }
+
+  constructor(audioBuffer, channels, sel) {
+    this.buffer = audioBuffer;
+    this.channels = channels;
+    this.sampleRate = audioBuffer.sampleRate;
+    this.total = audioBuffer.length;
+    this.pos = 0;
+    this.sel = sel;
+    this.error = null;
+    this.muxer = null;
+    this.label = `${sel.label} recodificado`;
+    this.encoder = new AudioEncoder({
+      output: (chunk, meta) => {
+        try { this.muxer.addAudioChunk(chunk, meta); } catch (e) { this.error = this.error || e; }
+      },
+      error: (e) => { this.error = this.error || e; },
+    });
+    this.encoder.configure(sel.config);
+  }
+
+  get muxerConfig() {
+    return { codec: this.sel.muxCodec, numberOfChannels: this.channels, sampleRate: this.sampleRate };
+  }
+
+  attach(muxer) { this.muxer = muxer; }
+
+  async pumpUntil(tSec) {
+    const target = Math.min(this.total, Math.ceil(tSec * this.sampleRate));
+    const CHUNK = 4096;
+    while (this.pos < target) {
+      if (this.error) throw this.error;
+      const n = Math.min(CHUNK, this.total - this.pos);
+      const data = new Float32Array(n * this.channels);
+      for (let c = 0; c < this.channels; c++) {
+        data.set(this.buffer.getChannelData(c).subarray(this.pos, this.pos + n), c * n);
+      }
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate: this.sampleRate,
+        numberOfFrames: n,
+        numberOfChannels: this.channels,
+        timestamp: Math.round((this.pos / this.sampleRate) * 1e6),
+        data,
+      });
+      this.encoder.encode(audioData);
+      audioData.close();
+      this.pos += n;
+      if (this.encoder.encodeQueueSize > 32) await drainEncoder(this.encoder, 8);
+    }
+    if (this.error) throw this.error;
+  }
+
+  async finish() {
+    await this.pumpUntil(Infinity);
+    await this.encoder.flush();
+    if (this.error) throw this.error;
+  }
+
+  close() {
+    try { if (this.encoder.state !== 'closed') this.encoder.close(); } catch { /* cerrado */ }
+    this.buffer = null;
+  }
+}
+
+async function drainEncoder(encoder, max, signal) {
+  while (encoder.encodeQueueSize > max) {
+    checkAbort(signal);
+    if (encoder.state === 'closed') return;
+    if ('ondequeue' in encoder) {
+      await Promise.race([new Promise((r) => encoder.addEventListener('dequeue', r, { once: true })), sleep(50)]);
+    } else {
+      await sleep(4);
+    }
+  }
+}
+
+/* =================================================================== captura de cuadros */
+
+function makeCaptureCanvas(w, h) {
+  if (typeof OffscreenCanvas === 'function') {
+    try {
+      const c = new OffscreenCanvas(w, h);
+      const ctx = c.getContext('2d', { alpha: false });
+      if (ctx && typeof c.transferToImageBitmap === 'function') {
+        return { ctx, take: () => Promise.resolve(c.transferToImageBitmap()) };
+      }
+    } catch { /* se usa un canvas normal */ }
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { alpha: false });
+  return { ctx, take: () => createImageBitmap(c) };
+}
+
+/**
+ * Obtiene los cuadros del video reproduciéndolo (silenciado) y capturando cada cuadro
+ * presentado con requestVideoFrameCallback. Si el procesamiento va más lento que la
+ * reproducción, pausa el video hasta ponerse al día: el resultado no depende del tiempo
+ * real. Solo guarda en memoria unos pocos cuadros a la vez.
+ */
+class PlaybackCapture {
+  constructor(video, opts) {
+    this.video = video;
+    this.opts = opts;
+    this.chain = Promise.resolve();
+  }
+
+  run() {
+    const v = this.video;
+    const { width, height, totalOut, signal, tsBase, onProcessed } = this.opts;
+    const cap = makeCaptureCanvas(width, height);
+    // Con el detector en el hilo principal, cada detección bloquea la página mientras el video
+    // sigue avanzando y se perderían cuadros: se pausa tras cada cuadro capturado.
+    const maxInFlight = detector.worker ? MAX_IN_FLIGHT : 1;
+    const resumeAt = detector.worker ? 1 : 0;
+
+    return new Promise((resolve, reject) => {
+      const queue = [];
+      const listeners = [];
+      const drainWaiters = [];
+      let lastM = -1;
+      let interval = 0;
+      let captured = 0;
+      let recovered = 0;
+      let ended = false;
+      let consuming = false;
+      let finished = false;
+      let bpPaused = false;
+      let hidden = false;
+      let recovering = false;
+      let lastSynthetic = false; // lastM viene de una búsqueda (no es el tiempo exacto de un cuadro)
+      let lastPF = -1;           // presentedFrames del último callback (-1: desconocido)
+      let lastDropped = 0;
+      let watchdog = 0;
+      let lastCT = -1;
+      let lastMove = performance.now();
+
+      const on = (target, type, fn) => {
+        target.addEventListener(type, fn);
+        listeners.push(() => target.removeEventListener(type, fn));
+      };
+      const cleanup = () => {
+        finished = true;
+        listeners.forEach((off) => off());
+        clearInterval(watchdog);
+        try { v.pause(); } catch { /* nada */ }
+        for (const item of queue) item.resultP.then((r) => r.bitmap && r.bitmap.close(), () => {});
+        queue.length = 0;
+        drainWaiters.splice(0).forEach((fn) => fn());
+      };
+      const fail = (e) => {
+        if (finished) return;
+        cleanup();
+        reject(e);
+      };
+      const maybeFinish = () => {
+        if (!finished && ended && !recovering && !consuming && queue.length === 0) {
+          cleanup();
+          if (recovered) console.info(`[FaceOverlay] ${recovered} cuadros recuperados con búsqueda exacta.`);
+          resolve({ captured, recovered });
+        }
+      };
+      const resumeIfPossible = () => {
+        if (finished || ended || hidden || recovering || !bpPaused || queue.length > resumeAt) return;
+        bpPaused = false;
+        v.play().catch(fail);
+      };
+
+      // ¿Algún cuadro de salida (t = i/30) mostrará este cuadro de origen?
+      const needed = (m) => {
+        const i = Math.ceil(m * FPS - 1e-6);
+        if (captured === 0) return true;
+        if (i >= totalOut) return false;
+        if (!interval) return true;
+        return i / FPS < m + interval * 0.98;
+      };
+
+      const pump = async () => {
+        if (consuming || finished) return;
+        consuming = true;
+        try {
+          while (queue.length && !finished) {
+            const item = queue[0];
+            const r = await item.resultP;
+            queue.shift();
+            drainWaiters.splice(0).forEach((fn) => fn());
+            if (finished) { if (r.bitmap) r.bitmap.close(); break; }
+            if (r.error) console.warn('[FaceOverlay] Detección fallida en un cuadro:', r.error);
+            await onProcessed(item.m, r.bitmap, r.result);
+            resumeIfPossible();
+          }
+        } catch (e) {
+          consuming = false;
+          fail(e);
+          return;
+        }
+        consuming = false;
+        maybeFinish();
+      };
+
+      // Copia el cuadro que muestra ahora el video y lo pone en cola para detectar el rostro.
+      const capture = (m) => {
+        cap.ctx.drawImage(v, 0, 0, width, height);
+        const bitmapP = cap.take();
+        const resultP = this.chain.then(() => bitmapP).then((bmp) => detector.detectVideo(bmp, tsBase + m * 1000, true));
+        this.chain = resultP.catch(() => {});
+        queue.push({ m, resultP });
+        captured++;
+        pump();
+      };
+
+      // Instantes de salida (i/30) posteriores a `from` y anteriores a `to` que deberían mostrar
+      // un cuadro de origen que no se llegó a capturar.
+      const missingTargets = (from, to) => {
+        const start = from < 0 ? 0 : from + (interval || 1 / FPS) * 0.9;
+        const list = [];
+        for (let i = Math.ceil(start * FPS - 1e-6); i < totalOut && i / FPS < to - 1e-6; i++) list.push(i / FPS);
+        return list;
+      };
+
+      // Si el navegador no llegó a presentar algunos cuadros (equipo sobrecargado, ventana
+      // tapada…), se recuperan con búsquedas exactas (seek) antes de seguir reproduciendo.
+      // Es más lento que reproducir, pero el resultado no se salta cuadros.
+      const recover = async (targets) => {
+        recovering = true;
+        v.pause();
+        try {
+          for (const t of targets) {
+            while (!finished && queue.length >= maxInFlight) {
+              await new Promise((r) => drainWaiters.push(r));
+            }
+            if (finished) return;
+            v.currentTime = t;
+            await waitEvent(v, 'seeked', { timeout: 15000, signal });
+            if (finished) return;
+            capture(t);
+            recovered++;
+            lastM = t;
+            lastSynthetic = true;
+          }
+        } finally {
+          recovering = false;
+          lastPF = -1;
+          lastDropped = droppedFrames();
+        }
+        bpPaused = true;
+        resumeIfPossible();
+      };
+
+      const droppedFrames = () => {
+        try { return v.getVideoPlaybackQuality().droppedVideoFrames || 0; } catch { return 0; }
+      };
+
+      const onFrame = (_now, meta) => {
+        if (finished) return;
+        try {
+          const m = meta.mediaTime;
+          const pf = typeof meta.presentedFrames === 'number' ? meta.presentedFrames : -1;
+          const dropped = droppedFrames();
+          if (!recovering && m > lastM + 1e-6) {
+            const d = lastM >= 0 ? m - lastM : m;
+            // ¿Se saltó cuadros? Lo dicen presentedFrames (callbacks perdidos) y droppedVideoFrames
+            // (cuadros descartados); sin esos datos, un salto de tiempo anormal.
+            let gap;
+            if (lastM < 0) gap = m > 1.5 / FPS;
+            else if (pf >= 0 && lastPF >= 0) gap = (pf - lastPF > 1 || dropped > lastDropped) && (!interval || d > interval * 1.4);
+            else gap = interval > 0 && d > interval * 1.6;
+            const targets = gap ? missingTargets(lastM, m) : [];
+            if (targets.length) {
+              recover(targets).catch(fail);
+            } else {
+              if (lastM >= 0 && !gap && !lastSynthetic && d > 0.002 && d < 0.25) {
+                interval = interval ? interval * 0.85 + d * 0.15 : d;
+              }
+              if (needed(m)) capture(m);
+              lastM = m;
+              lastSynthetic = false;
+            }
+          }
+          if (!recovering) {
+            lastPF = pf;
+            lastDropped = dropped;
+          }
+          if (!recovering && queue.length >= maxInFlight && !v.paused) {
+            bpPaused = true;
+            v.pause();
+          }
+        } catch (e) {
+          fail(e);
+          return;
+        }
+        v.requestVideoFrameCallback(onFrame);
+      };
+
+      on(v, 'ended', () => {
+        // Deja pasar el último callback de cuadro antes de cerrar.
+        setTimeout(() => {
+          if (finished || recovering || !v.ended) return;
+          // ¿Faltan cuadros del final que el navegador no llegó a presentar?
+          const targets = missingTargets(lastM, v.duration);
+          if (targets.length) { recover(targets).catch(fail); return; }
+          ended = true;
+          maybeFinish();
+        }, 250);
+      });
+      on(v, 'error', () => fail(codedError('VIDEO_DECODE', 'Error al decodificar el video.')));
+      on(document, 'visibilitychange', () => {
+        if (finished || ended) return;
+        if (document.hidden) {
+          hidden = true;
+          if (!recovering) v.pause();
+        } else if (hidden) {
+          hidden = false;
+          if (recovering) return; // al terminar la recuperación se reanuda sola
+          // Vuelve al último cuadro procesado para no perder los que pasaron en segundo plano.
+          if (lastM >= 0) v.currentTime = lastM;
+          if (bpPaused) resumeIfPossible();
+          else v.play().catch(fail);
+        }
+      });
+      if (signal) on(signal, 'abort', () => fail(signal.reason || abortError()));
+
+      watchdog = setInterval(() => {
+        if (finished || v.paused || hidden || ended || recovering) { lastMove = performance.now(); return; }
+        if (v.currentTime !== lastCT) { lastCT = v.currentTime; lastMove = performance.now(); return; }
+        const stuck = performance.now() - lastMove;
+        if (stuck > 4000 && v.duration - v.currentTime < 0.5) { ended = true; maybeFinish(); return; }
+        if (stuck > 30000) { fail(codedError('VIDEO_STALL', 'El video dejó de avanzar.')); return; }
+        if (stuck > 8000) v.play().catch(() => {});
+      }, 1000);
+
+      v.requestVideoFrameCallback(onFrame);
+      v.play().catch(fail);
+    });
+  }
+}
+
+/* =================================================================== trabajo: WebCodecs */
+
+async function runWebCodecsJob(job) {
+  const { video: v, plan, signal } = job;
+  const { Muxer, StreamTarget } = await loadMuxerLib();
+  const duration = state.video.duration;
+  const totalOut = Math.max(1, Math.ceil(duration * FPS - 1e-3));
+  const rect = fitRect(v.videoWidth, v.videoHeight);
+
+  // Audio
+  let audio = null;
+  if (plan.audio.kind === 'copy') {
+    audio = new AacCopySource(state.video.file, plan.audio.track);
+  } else if (plan.audio.kind === 'decode') {
+    setDetail('Extrayendo el audio…');
+    try {
+      audio = await ReencodeAudioSource.create(state.video.file, signal);
+    } catch (e) {
+      checkAbort(signal);
+      if (isMemoryError(e)) throw e;
+      console.warn('[FaceOverlay] Audio no disponible:', e);
+      job.notes.push('No se pudo extraer el audio (puede que el video no tenga sonido). El resultado no tendrá audio.');
+    }
+  } else if (plan.audio.note) {
+    job.notes.push(plan.audio.note);
+  }
+  if (audio) job.cleanup.push(() => audio.close());
+
+  const sink = new BlobSink();
+  const muxer = new Muxer({
+    target: new StreamTarget({
+      onData: (data, position) => sink.write(data, position),
+      chunked: true,
+      chunkSize: 4 * 1024 * 1024,
+    }),
+    video: { codec: 'avc', width: OUT_W, height: OUT_H, frameRate: FPS },
+    ...(audio ? { audio: audio.muxerConfig } : {}),
+    fastStart: false,
+    firstTimestampBehavior: 'cross-track-offset',
+  });
+  if (audio) audio.attach(muxer);
+
+  let failure = null;
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      try { muxer.addVideoChunk(chunk, meta); } catch (e) { failure = failure || e; }
+    },
+    error: (e) => { failure = failure || e; },
+  });
+  encoder.configure(plan.videoConfig);
+  job.cleanup.push(() => {
+    try { if (encoder.state !== 'closed') encoder.close(); } catch { /* cerrado */ }
+  });
+
+  const ctx = outCtx;
+  const comp = job.compositor;
+  const frameDur = 1e6 / FPS;
+  let nextOut = 0;
+  let hasComposite = false;
+
+  // Codifica los cuadros de salida con t < tLimit usando el lienzo actual.
+  const emitUntil = async (tLimit) => {
+    while (nextOut < totalOut && nextOut / FPS < tLimit - 1e-4) {
+      if (failure) throw failure;
+      checkAbort(signal);
+      const ts = Math.round(nextOut * frameDur);
+      if (audio) await audio.pumpUntil(ts / 1e6 + 1);
+      const frame = new VideoFrame(el.outCanvas, { timestamp: ts, duration: Math.round(frameDur) });
+      try {
+        encoder.encode(frame, { keyFrame: nextOut % KEYFRAME_EVERY === 0 });
+      } finally {
+        frame.close();
+      }
+      nextOut++;
+      if (encoder.encodeQueueSize > 8) await drainEncoder(encoder, 4, signal);
+      job.progress(nextOut, totalOut);
+    }
+  };
+
+  const composite = (bitmap, det) => {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, OUT_W, OUT_H);
+    ctx.drawImage(bitmap, rect.x, rect.y, rect.w, rect.h);
+    comp.update(det && det.found ? anchorsToCanvas(det.anchors, rect) : null, det && det.mean);
+    comp.draw(ctx);
+    if (job.opts.watermark) drawWatermark(ctx);
+  };
+
+  const capture = new PlaybackCapture(v, {
+    width: rect.w,
+    height: rect.h,
+    totalOut,
+    signal,
+    tsBase: job.tsBase,
+    onProcessed: async (m, bitmap, det) => {
+      if (!bitmap) return;
+      if (hasComposite) await emitUntil(m);
+      try { composite(bitmap, det); } finally { bitmap.close(); }
+      hasComposite = true;
+      await emitUntil(m); // primer cuadro: rellena los cuadros de salida anteriores
+    },
+  });
+
+  setDetail('Procesando cuadros…');
+  await capture.run();
+  if (!hasComposite) throw codedError('NO_FRAMES', 'Sin cuadros.');
+  await emitUntil(Infinity);
+
+  setDetail('Finalizando el archivo…');
+  await encoder.flush();
+  if (failure) throw failure;
+  if (audio) await audio.finish();
+  muxer.finalize();
+  encoder.close();
+
+  return {
+    blob: sink.toBlob('video/mp4'),
+    ext: 'mp4',
+    format: audio ? `MP4 · H.264 + ${audio.label}` : 'MP4 · H.264 (sin audio)',
+  };
+}
+
+/* =================================================================== trabajo: tiempo real (alternativo) */
+
+async function runRealtimeJob(job) {
+  const { video: v, plan, signal } = job;
+  const rect = fitRect(v.videoWidth, v.videoHeight);
+  const ctx = outCtx;
+  const comp = job.compositor;
+
+  // Detección asíncrona sobre una copia reducida del cuadro
+  const dw = Math.min(REALTIME_DETECT_MAX_W, rect.w);
+  const dh = Math.max(2, Math.round((rect.h * dw) / rect.w));
+  const det = makeCaptureCanvas(dw, dh);
+  let busy = false;
+
+  const paint = () => {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, OUT_W, OUT_H);
+    ctx.drawImage(v, rect.x, rect.y, rect.w, rect.h);
+    comp.draw(ctx);
+    if (job.opts.watermark) drawWatermark(ctx);
+  };
+
+  // Calentamiento: la primera detección en modo VIDEO inicializa el grafo de MediaPipe y puede
+  // tardar segundos. Se hace con el primer cuadro ANTES de reproducir; si no, el rostro faltaría
+  // al principio y aparecería desplazado (aplicado a un cuadro que ya pasó). Va antes de crear
+  // el stream del lienzo para que la grabación no empiece con un cuadro viejo.
+  setDetail('Preparando la detección…');
+  try {
+    det.ctx.drawImage(v, 0, 0, dw, dh);
+    const { result } = await detector.detectVideo(await det.take(), job.tsBase + v.currentTime * 1000, false);
+    comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean);
+  } catch (e) {
+    console.warn('[FaceOverlay] Detección inicial fallida:', e);
+  }
+  if (signal.aborted) throw codedError('CANCELLED', 'Cancelado por el usuario.');
+  paint(); // el lienzo ya muestra el primer cuadro cuando se crea el stream
+
+  const stream = el.outCanvas.captureStream(FPS);
+  job.cleanup.push(() => stream.getTracks().forEach((t) => t.stop()));
+  if (job.audioDest) {
+    for (const t of job.audioDest.stream.getAudioTracks()) stream.addTrack(t);
+  } else {
+    job.notes.push('No se pudo capturar el audio en este navegador: el resultado no tendrá sonido.');
+  }
+
+  const mime = plan.recorderMime;
+  const recorder = new MediaRecorder(stream, {
+    ...(mime ? { mimeType: mime } : {}),
+    videoBitsPerSecond: VIDEO_BITRATE,
+    audioBitsPerSecond: AUDIO_BITRATE,
+  });
+  const chunks = [];
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  const stopped = new Promise((resolve, reject) => {
+    recorder.onstop = resolve;
+    recorder.onerror = (e) => reject(e.error || e);
+  });
+  job.cleanup.push(() => { if (recorder.state !== 'inactive') recorder.stop(); });
+
+  // En el hilo principal la detección bloquea la página: se limita su frecuencia para que la
+  // grabación no pierda cuadros. En un Web Worker se detecta en cada cuadro libre.
+  const minGapMs = detector.worker ? 0 : 120;
+  let lastDetect = -Infinity;
+  const detect = () => {
+    if (busy) return;
+    const now = performance.now();
+    if (now - lastDetect < minGapMs) return;
+    lastDetect = now;
+    busy = true;
+    det.ctx.drawImage(v, 0, 0, dw, dh);
+    const tMs = job.tsBase + v.currentTime * 1000;
+    det.take()
+      .then((bmp) => detector.detectVideo(bmp, tMs, false))
+      .then(({ result }) => {
+        comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean);
+      })
+      .catch((e) => console.warn('[FaceOverlay] Detección fallida:', e))
+      .finally(() => { busy = false; });
+  };
+
+  const total = Math.max(1, Math.round(state.video.duration * FPS));
+  let running = true;
+  const loop = () => {
+    if (!running || job.done) return;
+    paint();
+    detect();
+    job.progress(Math.min(total, Math.round(v.currentTime * FPS)), total);
+    schedule();
+  };
+  const schedule = () => {
+    if (caps.rvfc) v.requestVideoFrameCallback(loop);
+    else requestAnimationFrame(loop);
+  };
+
+  const onVis = () => {
+    if (document.hidden) {
+      v.pause();
+      if (recorder.state === 'recording') recorder.pause();
+    } else if (running) {
+      if (recorder.state === 'paused') recorder.resume();
+      v.play().catch(() => {});
+    }
+  };
+  document.addEventListener('visibilitychange', onVis);
+  job.cleanup.push(() => document.removeEventListener('visibilitychange', onVis));
+
+  paint();
+  recorder.start(1000);
+  // Pre-roll: algunos codificadores (VP9 en Chrome) descartan los cuadros que llegan mientras se
+  // inicializan (~0,5 s). Se repinta el primer cuadro un momento antes de reproducir para no
+  // perder el principio del video.
+  const preroll = setInterval(paint, 1000 / FPS);
+  try {
+    await sleep(REALTIME_PREROLL_MS);
+  } finally {
+    clearInterval(preroll);
+  }
+  if (signal.aborted) throw codedError('CANCELLED', 'Cancelado por el usuario.');
+  const endedP = waitEvent(v, 'ended', { signal });
+  schedule();
+  await v.play();
+  setDetail('Grabando en tiempo real…');
+  await endedP;
+  running = false;
+  paint();
+  await sleep(300);
+  recorder.stop();
+  await stopped;
+
+  const type = (mime || recorder.mimeType || 'video/webm').split(';')[0];
+  const ext = type.includes('mp4') ? 'mp4' : 'webm';
+  return {
+    blob: new Blob(chunks, { type }),
+    ext,
+    format: `${ext.toUpperCase()} · grabado con MediaRecorder`,
+  };
+}
+
+/* =================================================================== orquestación */
+
+const wake = {
+  lock: null,
+  wanted: false,
+  async acquire() {
+    this.wanted = true;
+    if (!('wakeLock' in navigator) || this.lock || document.hidden) return;
+    try {
+      this.lock = await navigator.wakeLock.request('screen');
+      this.lock.addEventListener('release', () => { this.lock = null; });
+    } catch (e) {
+      console.info('[FaceOverlay] Wake Lock no disponible:', e && e.message);
+    }
+  },
+  async release() {
+    this.wanted = false;
+    try { if (this.lock) await this.lock.release(); } catch { /* liberado */ }
+    this.lock = null;
+  },
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wake.wanted) wake.acquire();
+});
+
+function setDetail(text) {
+  el.progressDetail.textContent = text;
+}
+
+function makeProgress(job) {
+  let lastUi = 0;
+  let lastAnnounced = -1;
+  let eta = null;
+  return (done, total) => {
+    const now = performance.now();
+    if (now - lastUi < 200 && done < total) return;
+    lastUi = now;
+    const p = total ? Math.min(1, done / total) : 0;
+    const pct = Math.floor(p * 100);
+    const elapsed = (now - job.t0) / 1000;
+    if (p > 0.01 && elapsed > 2) {
+      const raw = (elapsed * (1 - p)) / p;
+      eta = eta == null ? raw : eta * 0.85 + raw * 0.15;
+    }
+    el.progress.value = p * 100;
+    el.progressPct.textContent = `${pct} %`;
+    const etaText = eta == null ? 'calculando el tiempo restante…' : `quedan aprox. ${fmtDuration(eta)}`;
+    el.progressDetail.textContent = `Cuadro ${done.toLocaleString('es')} de ${total.toLocaleString('es')} · ${etaText}`;
+    const decile = Math.floor(pct / 10);
+    if (decile !== lastAnnounced) {
+      lastAnnounced = decile;
+      el.progressSr.textContent = `Progreso: ${pct} %`;
+    }
+  };
+}
+
+function setRunningUi(on) {
+  el.processIdle.hidden = on;
+  el.processRunning.hidden = !on;
+  if (on) {
+    el.progress.value = 0;
+    el.progressPct.textContent = '0 %';
+    el.progressDetail.textContent = 'Preparando…';
+  }
+}
+
+function drawPlaceholder() {
+  outCtx.fillStyle = '#000';
+  outCtx.fillRect(0, 0, OUT_W, OUT_H);
+  outCtx.fillStyle = '#9ca3af';
+  outCtx.font = '600 32px system-ui, sans-serif';
+  outCtx.textAlign = 'center';
+  outCtx.textBaseline = 'middle';
+  outCtx.fillText('Vista previa del resultado', OUT_W / 2, OUT_H / 2);
+}
+
+/** Se llama directamente desde el clic: lo síncrono ocurre dentro del gesto del usuario. */
+function startJob() {
+  if (state.job) return;
+  const plan = state.plan;
+  if (!plan || !plan.mode || !state.face || !state.video) {
+    showMsg(el.processMsg, 'error', 'Falta información para procesar. Revisa los pasos anteriores.');
+    return;
+  }
+  hideMsg(el.processMsg);
+
+  const v = document.createElement('video');
+  v.playsInline = true;
+  v.setAttribute('playsinline', '');
+  v.muted = plan.mode !== 'realtime';
+  v.preload = 'auto';
+  v.setAttribute('aria-label', 'Video original en proceso');
+  v.src = state.video.url;
+  el.sourceHolder.replaceChildren(v);
+
+  const job = {
+    plan,
+    video: v,
+    opts: { watermark: el.optWatermark.checked },
+    controller: new AbortController(),
+    cleanup: [],
+    notes: [...plan.notes],
+    t0: performance.now(),
+    tsBase: 0,
+    done: false,
+  };
+  job.signal = job.controller.signal;
+  job.progress = makeProgress(job);
+
+  if (plan.mode === 'realtime') {
+    // El audio se enruta a una pista de grabación, no a los altavoces.
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      try {
+        const ac = new AC();
+        const src = ac.createMediaElementSource(v);
+        const dest = ac.createMediaStreamDestination();
+        src.connect(dest);
+        ac.resume().catch(() => {});
+        job.audioDest = dest;
+        job.cleanup.push(() => { ac.close().catch(() => {}); });
+      } catch (e) {
+        console.warn('[FaceOverlay] Sin captura de audio:', e);
+      }
+    }
+    // iOS exige iniciar la reproducción con sonido dentro del gesto del usuario.
+    const p = v.play();
+    if (p) {
+      job.unlock = Promise.race([p.then(() => v.pause()), sleep(5000)]).catch(() => {});
+    }
+  }
+
+  state.job = job;
+  setRunningUi(true);
+  runJob(job);
+}
+
+async function runJob(job) {
+  const v = job.video;
+  const { signal } = job;
+  await wake.acquire();
+  try {
+    if (job.unlock) await job.unlock;
+    if (v.readyState < 1) await waitEvent(v, 'loadedmetadata', { timeout: 20000, signal });
+    if (v.currentTime > 0) {
+      v.pause();
+      v.currentTime = 0;
+      await waitEvent(v, 'seeked', { timeout: 10000, signal });
+    }
+    if (!v.videoWidth) throw codedError('VIDEO_DECODE', 'Sin pista de video.');
+    await detector.resetVideo();
+    job.tsBase = 0;
+    job.compositor = new Compositor(state.face);
+    drawPlaceholder();
+
+    const res = job.plan.mode === 'webcodecs' ? await runWebCodecsJob(job) : await runRealtimeJob(job);
+    finishJob(job, res);
+  } catch (e) {
+    if (signal.aborted) {
+      showMsg(el.processMsg, 'info', 'Procesamiento cancelado. Puedes volver a intentarlo cuando quieras.');
+    } else {
+      console.error(e);
+      showMsg(el.processMsg, 'error', friendlyError(e));
+    }
+  } finally {
+    cleanupJob(job);
+  }
+}
+
+function cleanupJob(job) {
+  job.done = true;
+  for (const fn of job.cleanup.splice(0).reverse()) {
+    try { fn(); } catch (e) { console.warn(e); }
+  }
+  const v = job.video;
+  try {
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  } catch { /* nada */ }
+  v.remove();
+  wake.release();
+  state.job = null;
+  setRunningUi(false);
+  drawPlaceholder();
+}
+
+function finishJob(job, res) {
+  clearResult();
+  const filename = `faceoverlay_AI_${fileStamp()}.${res.ext}`;
+  const { frames, drawn } = job.compositor.stats;
+  const coverage = frames ? Math.round((drawn / frames) * 100) : 0;
+  const url = makeUrl(res.blob);
+  state.result = { blob: res.blob, url, filename };
+
+  el.resultVideo.src = url;
+  el.downloadLink.href = url;
+  el.downloadLink.download = filename;
+  el.downloadLink.setAttribute('aria-label', `Descargar ${filename}`);
+
+  fillInfo(el.resultInfo, [
+    ['Archivo', filename],
+    ['Formato', res.format],
+    ['Tamaño', fmtBytes(res.blob.size)],
+    ['Duración', fmtDuration(state.video.duration)],
+    ['Rostro superpuesto', `${coverage} % de los cuadros`],
+    ['Tiempo de proceso', fmtDuration((performance.now() - job.t0) / 1000)],
+  ]);
+
+  const notes = [...job.notes];
+  if (drawn === 0) notes.unshift('No se detectó ningún rostro en el video, así que no se superpuso nada: los cuadros quedan como en el original.');
+  if (notes.length) showMsg(el.resultMsg, 'warn', notes);
+  else showMsg(el.resultMsg, 'ok', 'Listo. El archivo se generó en tu dispositivo y no se ha enviado a ningún sitio.');
+
+  let canShare = false;
+  try {
+    const f = new File([res.blob], filename, { type: res.blob.type });
+    canShare = typeof navigator.canShare === 'function' && navigator.canShare({ files: [f] });
+  } catch { canShare = false; }
+  el.shareBtn.hidden = !canShare;
+
+  goTo(5);
+}
+
+function clearResult() {
+  if (!state.result) return;
+  freeUrl(state.result.url);
+  state.result = null;
+  el.resultVideo.removeAttribute('src');
+  el.resultVideo.load();
+  el.downloadLink.removeAttribute('href');
+  hideMsg(el.resultMsg);
+}
+
+/* =================================================================== eventos */
+
+function enableDrop(input, handler) {
+  const label = document.querySelector(`label[for="${input.id}"]`);
+  label.addEventListener('dragover', (e) => { e.preventDefault(); label.classList.add('dragover'); });
+  label.addEventListener('dragleave', () => label.classList.remove('dragover'));
+  label.addEventListener('drop', (e) => {
+    e.preventDefault();
+    label.classList.remove('dragover');
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handler(file);
+  });
+}
+
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => e.preventDefault());
+
+el.faceInput.addEventListener('change', () => handleFaceFile(el.faceInput.files[0]));
+el.videoInput.addEventListener('change', () => handleVideoFile(el.videoInput.files[0]));
+enableDrop(el.faceInput, handleFaceFile);
+enableDrop(el.videoInput, handleVideoFile);
+
+el.faceNext.addEventListener('click', () => { if (state.face) goTo(2); });
+el.videoBack.addEventListener('click', () => goTo(1));
+el.videoNext.addEventListener('click', () => { if (state.video) enterConsentStep(); });
+for (const box of el.consentBoxes) box.addEventListener('change', updateConsent);
+el.consentBack.addEventListener('click', () => goTo(2));
+el.consentNext.addEventListener('click', () => {
+  if (el.consentBoxes.every((b) => b.checked) && state.plan && state.plan.mode) enterProcessStep();
+});
+el.processBack.addEventListener('click', () => goTo(3));
+el.processStart.addEventListener('click', startJob);
+el.processCancel.addEventListener('click', () => {
+  if (state.job) state.job.controller.abort();
+});
+
+el.shareBtn.addEventListener('click', async () => {
+  const r = state.result;
+  if (!r) return;
+  try {
+    const file = new File([r.blob], r.filename, { type: r.blob.type });
+    await navigator.share({ files: [file], title: 'FaceOverlay' });
+  } catch (e) {
+    if (e && e.name !== 'AbortError') showMsg(el.resultMsg, 'warn', 'No se pudo compartir el archivo. Usa el botón «Descargar video».');
+  }
+});
+
+el.againVideo.addEventListener('click', () => {
+  clearResult();
+  clearVideo();
+  el.videoInput.value = '';
+  goTo(2);
+});
+
+el.restart.addEventListener('click', () => {
+  clearResult();
+  clearVideo();
+  clearFace();
+  el.faceInput.value = '';
+  el.videoInput.value = '';
+  el.optWatermark.checked = true;
+  goTo(1);
+});
+
+window.addEventListener('beforeunload', (e) => {
+  if (state.job) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+window.addEventListener('unhandledrejection', (e) => console.error('[FaceOverlay]', e.reason));
+
+/* =================================================================== PWA */
+
+function setupServiceWorker() {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) {
+    el.offlineStatus.textContent = '';
+    return;
+  }
+  let userAskedUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (userAskedUpdate) window.location.reload();
+  });
+  const offerUpdate = (worker) => {
+    el.updateBanner.hidden = false;
+    el.updateBtn.onclick = () => {
+      if (state.job) {
+        showMsg(el.processMsg, 'info', 'La actualización se aplicará cuando termine el procesamiento.');
+        return;
+      }
+      userAskedUpdate = true;
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    };
+  };
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).then((reg) => {
+    if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      if (!w) return;
+      w.addEventListener('statechange', () => {
+        if (w.state === 'installed' && navigator.serviceWorker.controller) offerUpdate(w);
+      });
+    });
+    return navigator.serviceWorker.ready;
+  }).then(() => {
+    el.offlineStatus.textContent = 'Lista para usarse sin conexión.';
+  }).catch((e) => console.warn('[FaceOverlay] Service worker no registrado:', e));
+}
+
+/* =================================================================== inicio */
+
+drawPlaceholder();
+goTo(1, false);
+setupServiceWorker();
+loadMuxerLib().catch((e) => {
+  if (caps.webcodecs) {
+    el.engineStatus.textContent = friendlyError(e);
+    el.engineStatus.classList.add('error');
+  }
+});

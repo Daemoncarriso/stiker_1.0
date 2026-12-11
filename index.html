@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- Política de seguridad estricta: nada se carga ni se envía fuera de este sitio. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="FaceOverlay superpone un rostro sobre tus videos. Todo el procesamiento ocurre en tu dispositivo.">
+  <meta name="theme-color" content="#0e7490">
+  <meta name="color-scheme" content="light dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="FaceOverlay">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>FaceOverlay</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Saltar al contenido</a>
+
+  <header class="app-header">
+    <div class="brand">
+      <img src="icons/icon.svg" alt="" width="36" height="36">
+      <span class="brand-name">FaceOverlay</span>
+    </div>
+    <p class="privacy-badge" role="note">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      <span>Tus archivos nunca salen de tu dispositivo</span>
+    </p>
+  </header>
+
+  <nav class="stepper-nav" aria-label="Pasos del proceso">
+    <ol class="stepper" id="stepper">
+      <li data-step="1"><span class="step-num" aria-hidden="true">1</span><span class="step-label">Rostro</span></li>
+      <li data-step="2"><span class="step-num" aria-hidden="true">2</span><span class="step-label">Video</span></li>
+      <li data-step="3"><span class="step-num" aria-hidden="true">3</span><span class="step-label">Consentimiento</span></li>
+      <li data-step="4"><span class="step-num" aria-hidden="true">4</span><span class="step-label">Procesar</span></li>
+      <li data-step="5"><span class="step-num" aria-hidden="true">5</span><span class="step-label">Descargar</span></li>
+    </ol>
+  </nav>
+
+  <main id="main">
+    <p id="engine-status" class="engine-status" role="status" aria-live="polite">Preparando el detector de rostros…</p>
+    <noscript><p class="msg msg-error">FaceOverlay necesita JavaScript activado.</p></noscript>
+
+    <!-- PASO 1: ROSTRO -->
+    <section id="step-1" class="step card" aria-labelledby="h-step-1">
+      <h2 id="h-step-1" tabindex="-1">1. Elige el rostro</h2>
+      <p class="hint">Usa una foto <strong>frontal</strong>, con <strong>buena luz</strong> y sin nada que tape la cara (gafas oscuras, mano, cabello). Solo rostros propios o de personas que dieron su consentimiento.</p>
+
+      <input id="face-input" class="file-input" type="file" accept="image/jpeg,image/png,image/webp">
+      <label for="face-input" class="file-label">
+        <span class="btn btn-primary btn-block">Elegir imagen</span>
+        <span class="file-meta">JPG, PNG o WebP</span>
+      </label>
+
+      <div id="face-preview" class="preview-grid" hidden>
+        <figure>
+          <img id="face-img" alt="Imagen del rostro elegida">
+          <figcaption>Imagen elegida</figcaption>
+        </figure>
+        <figure>
+          <canvas id="face-cutout" role="img" aria-label="Rostro recortado que se superpondrá en el video"></canvas>
+          <figcaption>Rostro recortado</figcaption>
+        </figure>
+      </div>
+
+      <div id="face-msg" class="msg" role="status" aria-live="polite" hidden></div>
+
+      <div class="actions">
+        <button id="face-next" class="btn btn-primary" type="button" disabled>Siguiente</button>
+      </div>
+    </section>
+
+    <!-- PASO 2: VIDEO -->
+    <section id="step-2" class="step card" aria-labelledby="h-step-2" hidden>
+      <h2 id="h-step-2" tabindex="-1">2. Elige el video</h2>
+      <p class="hint">MP4, WebM o MOV de hasta <strong>10 minutos</strong>. La cara más grande de cada cuadro recibirá la superposición.</p>
+
+      <input id="video-input" class="file-input" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov">
+      <label for="video-input" class="file-label">
+        <span class="btn btn-primary btn-block">Elegir video</span>
+        <span class="file-meta">MP4, WebM o MOV · máximo 10 min</span>
+      </label>
+
+      <div id="video-preview" class="video-preview" hidden>
+        <video id="video-el" controls playsinline muted preload="metadata" aria-label="Vista previa del video elegido"></video>
+        <dl id="video-info" class="info-list"></dl>
+      </div>
+
+      <div id="video-msg" class="msg" role="status" aria-live="polite" hidden></div>
+
+      <div class="actions">
+        <button id="video-back" class="btn" type="button">Atrás</button>
+        <button id="video-next" class="btn btn-primary" type="button" disabled>Siguiente</button>
+      </div>
+    </section>
+
+    <!-- PASO 3: CONSENTIMIENTO -->
+    <section id="step-3" class="step card" aria-labelledby="h-step-3" hidden>
+      <h2 id="h-step-3" tabindex="-1">3. Consentimiento y uso responsable</h2>
+      <p class="hint">FaceOverlay es para proyectos personales con tu propio rostro o el de personas que dieron su permiso. Confirma lo siguiente para continuar:</p>
+
+      <fieldset class="consent">
+        <legend class="visually-hidden">Confirmaciones obligatorias</legend>
+        <label class="check">
+          <input type="checkbox" id="c-face" required>
+          <span>El rostro de la imagen es <strong>mío</strong> o la persona me dio su <strong>consentimiento explícito</strong> para este uso.</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="c-video" required>
+          <span>Tengo derecho a usar este video y las personas que aparecen en él están de acuerdo.</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="c-use" required>
+          <span>No usaré el resultado para engañar, suplantar a nadie, acosar, difamar ni crear contenido sexual o político engañoso.</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="c-label" required>
+          <span>Si lo comparto, diré que es un video editado. El archivo llevará <code>_AI_</code> en su nombre.</span>
+        </label>
+      </fieldset>
+
+      <fieldset class="options">
+        <legend>Opciones</legend>
+        <label class="check">
+          <input type="checkbox" id="opt-watermark" checked>
+          <span>Añadir la marca visible «Editado con IA» en una esquina del video</span>
+        </label>
+      </fieldset>
+
+      <p id="mode-info" class="mode-info"></p>
+
+      <div class="actions">
+        <button id="consent-back" class="btn" type="button">Atrás</button>
+        <button id="consent-next" class="btn btn-primary" type="button" disabled>Siguiente</button>
+      </div>
+    </section>
+
+    <!-- PASO 4: PROCESAR -->
+    <section id="step-4" class="step card" aria-labelledby="h-step-4" hidden>
+      <h2 id="h-step-4" tabindex="-1">4. Procesar</h2>
+
+      <dl id="job-summary" class="info-list"></dl>
+
+      <div class="msg msg-warn" role="note">
+        <strong>Mantén esta pestaña abierta y visible.</strong>
+        No cambies de pestaña, no minimices el navegador y no bloquees la pantalla hasta que termine. Si sales, el proceso se pausa.
+      </div>
+
+      <div id="process-idle" class="actions">
+        <button id="process-back" class="btn" type="button">Atrás</button>
+        <button id="process-start" class="btn btn-primary" type="button">Iniciar procesamiento</button>
+      </div>
+
+      <div id="process-running" class="process-running" hidden>
+        <label id="progress-label" for="progress" class="progress-label">Progreso: <span id="progress-pct">0 %</span></label>
+        <progress id="progress" max="100" value="0"></progress>
+        <p id="progress-detail" class="progress-detail" aria-live="off">Preparando…</p>
+        <p id="progress-sr" class="visually-hidden" role="status" aria-live="polite"></p>
+
+        <div class="process-previews">
+          <figure class="out-figure">
+            <canvas id="out-canvas" width="1280" height="720" role="img" aria-label="Vista previa del resultado mientras se procesa"></canvas>
+            <figcaption>Resultado (1280×720)</figcaption>
+          </figure>
+          <figure class="src-figure">
+            <div id="source-holder" class="source-holder"></div>
+            <figcaption>Original</figcaption>
+          </figure>
+        </div>
+
+        <div class="actions">
+          <button id="process-cancel" class="btn btn-danger" type="button">Cancelar</button>
+        </div>
+      </div>
+
+      <div id="process-msg" class="msg" role="alert" hidden></div>
+    </section>
+
+    <!-- PASO 5: DESCARGAR -->
+    <section id="step-5" class="step card" aria-labelledby="h-step-5" hidden>
+      <h2 id="h-step-5" tabindex="-1">5. Descarga tu video</h2>
+      <video id="result-video" controls playsinline aria-label="Vista previa del video resultante"></video>
+      <dl id="result-info" class="info-list"></dl>
+      <div id="result-msg" class="msg" role="status" hidden></div>
+      <div class="actions actions-stack">
+        <a id="download-link" class="btn btn-primary btn-block" href="#" download>Descargar video</a>
+        <button id="share-btn" class="btn btn-block" type="button" hidden>Compartir o guardar en el dispositivo</button>
+      </div>
+      <div class="actions">
+        <button id="again-video" class="btn" type="button">Usar otro video</button>
+        <button id="restart" class="btn" type="button">Empezar de nuevo</button>
+      </div>
+    </section>
+
+    <details class="card about">
+      <summary>¿Cómo protege FaceOverlay tu privacidad?</summary>
+      <ul>
+        <li>La detección del rostro (MediaPipe), la composición y la codificación del video se hacen <strong>en tu dispositivo</strong>.</li>
+        <li>No se envía ninguna imagen, video ni dato a ningún servidor. No hay analítica, cookies ni telemetría.</li>
+        <li>La página bloquea cualquier conexión a otros dominios, incluidas las métricas de uso que la librería MediaPipe intenta enviar por defecto.</li>
+        <li>Tus archivos solo existen en la memoria de esta pestaña y se liberan al terminar o al empezar de nuevo. No se guardan en el almacenamiento del navegador.</li>
+        <li>Tras la primera visita la app funciona sin conexión: puedes activar el modo avión y seguir usándola.</li>
+      </ul>
+    </details>
+  </main>
+
+  <footer class="app-footer">
+    <p>Uso responsable: solo con tu rostro o el de personas que dieron su consentimiento. <span id="offline-status"></span></p>
+  </footer>
+
+  <div id="update-banner" class="update-banner" role="status" hidden>
+    <span>Hay una nueva versión de FaceOverlay.</span>
+    <button id="update-btn" class="btn btn-small" type="button">Actualizar</button>
+  </div>
+</body>
+</html>
