@@ -8,7 +8,8 @@
  * analítica, ni cookies, ni almacenamiento de archivos. Los blobs se liberan con
  * URL.revokeObjectURL en cuanto dejan de usarse.
  */
-import { installNetworkGuard, FACE_OVAL, LANDMARKS, createEngine } from './worker.js';
+import { installNetworkGuard, createEngine } from './worker.js';
+import { buildTrack, keyframesJson, readDraft, guessSegments, injectIntoDraft } from './capcut.js';
 
 installNetworkGuard(window);
 
@@ -23,8 +24,10 @@ const SMOOTH_ALPHA = 0.6;             // EMA de posición, escala y rotación
 const COLOR_ALPHA = 0.25;             // EMA del ajuste de color (más lento para evitar parpadeo)
 const COLOR_STRENGTH = 0.9;           // 1 = igualar el color medio por completo
 const HOLD_FRAMES = 10;               // cuadros sin cara en los que se mantiene la última pose
-const MAX_FACE_IMAGE_SIDE = 1600;     // la foto se reduce a este lado máximo para detectar
-const MAX_CUTOUT_SIDE = 640;          // tamaño máximo del recorte del rostro
+const MAX_OVERLAY_SIDE = 1024;        // la imagen subida se reduce a este lado máximo
+// Anclajes supuestos (ojo izq., ojo der., boca, en fracción del ancho/alto) para una imagen
+// sin cara detectable: proporciones típicas de un recorte de cara de frente.
+const DEFAULT_ANCHORS = [[0.32, 0.42], [0.68, 0.42], [0.5, 0.76]];
 const VIDEO_BITRATE = 5_000_000;
 const AUDIO_BITRATE = 128_000;
 const KEYFRAME_EVERY = FPS * 2;       // un cuadro clave cada 2 s
@@ -57,7 +60,6 @@ const el = {
   faceInput: $('#face-input'),
   facePreview: $('#face-preview'),
   faceImg: $('#face-img'),
-  faceCutout: $('#face-cutout'),
   faceMsg: $('#face-msg'),
   faceNext: $('#face-next'),
   // paso 2
@@ -96,6 +98,17 @@ const el = {
   shareBtn: $('#share-btn'),
   againVideo: $('#again-video'),
   restart: $('#restart'),
+  // keyframes de CapCut
+  kfInfo: $('#kf-info'),
+  kfScale: $('#kf-scale'),
+  kfFlipRot: $('#kf-flip-rot'),
+  kfDownload: $('#kf-download'),
+  draftInput: $('#draft-input'),
+  draftOptions: $('#draft-options'),
+  draftTarget: $('#draft-target'),
+  draftVideo: $('#draft-video'),
+  draftApply: $('#draft-apply'),
+  draftMsg: $('#draft-msg'),
   // actualización
   updateBanner: $('#update-banner'),
   updateBtn: $('#update-btn'),
@@ -218,8 +231,13 @@ function friendlyError(e) {
       return 'Faltan las librerías locales en vendor/. Ejecuta el script scripts/descargar-dependencias y vuelve a publicar la app.';
     case 'ENGINE_INIT':
       return 'No se pudo iniciar el detector de rostros en este navegador. Prueba con una versión reciente de Chrome, Edge o Safari.';
-    case 'NO_FACE':
-      return 'No se detectó ningún rostro en la imagen. Usa una foto frontal, nítida y con buena luz, donde la cara se vea completa.';
+    case 'IMAGE_EMPTY':
+      return 'La imagen es transparente por completo (o casi): no hay nada que colocar. Revisa el recorte.';
+    case 'DRAFT_PARSE':
+      return 'No se pudo leer el archivo como JSON. Si viene de una versión reciente de CapCut para PC, es probable que el proyecto esté cifrado y no se pueda editar: usa el archivo de keyframes JSON.';
+    case 'DRAFT_SCHEMA':
+    case 'DRAFT_RANGE':
+      return msg;
     case 'IMAGE_FORMAT':
       return 'Formato de imagen no soportado. Usa un archivo JPG, PNG o WebP.';
     case 'VIDEO_FORMAT':
@@ -495,18 +513,16 @@ async function handleFaceFile(file) {
     if (token !== faceToken) { freeUrl(url); return; }
     el.faceImg.src = url;
     el.facePreview.hidden = false;
-    showMsg(el.faceMsg, 'info', 'Buscando el rostro…');
+    showMsg(el.faceMsg, 'info', 'Preparando la imagen…');
     await detectorReady;
-    const face = await prepareFace(img, url);
+    const face = await prepareOverlay(img, url);
     if (token !== faceToken) { freeUrl(url); return; }
     state.face = face;
 
-    el.faceCutout.width = face.width;
-    el.faceCutout.height = face.height;
-    el.faceCutout.getContext('2d').drawImage(face.canvas, 0, 0);
-
-    const lines = ['Rostro detectado. Este recorte se superpondrá en el video.', ...face.warnings];
-    showMsg(el.faceMsg, face.warnings.length ? 'warn' : 'ok', lines);
+    const first = face.aligned
+      ? 'Imagen lista. Se alineará con la cara del video usando los ojos y la boca detectados en ella.'
+      : 'Imagen lista.';
+    showMsg(el.faceMsg, face.warnings.length ? 'warn' : 'ok', [first, ...face.warnings]);
     el.faceNext.disabled = false;
   } catch (e) {
     freeUrl(url);
@@ -521,133 +537,90 @@ async function handleFaceFile(file) {
 }
 
 /**
- * Detecta el rostro una sola vez, lo recorta con la máscara del óvalo facial con bordes
- * difuminados y guarda los anclajes (ojos y boca) en coordenadas del recorte.
+ * Prepara la imagen subida TAL CUAL (el recorte se hace fuera de la app): se reduce a un
+ * tamaño máximo, se conserva su transparencia y se calculan los anclajes (ojos y boca).
+ * Si la imagen contiene una cara detectable, los anclajes salen de ella y la alineación es
+ * precisa; si no (máscara, dibujo, recorte muy ajustado), se suponen las proporciones
+ * típicas de una cara recortada.
  */
-async function prepareFace(img, url) {
+async function prepareOverlay(img, url) {
   const iw = img.naturalWidth;
   const ih = img.naturalHeight;
   if (!iw || !ih) throw codedError('IMAGE_FORMAT', 'Imagen vacía.');
-  const sc = Math.min(1, MAX_FACE_IMAGE_SIDE / Math.max(iw, ih));
-  const w = Math.max(1, Math.round(iw * sc));
-  const h = Math.max(1, Math.round(ih * sc));
+  const sc = Math.min(1, MAX_OVERLAY_SIDE / Math.max(iw, ih));
+  const w = Math.max(8, Math.round(iw * sc));
+  const h = Math.max(8, Math.round(ih * sc));
 
-  const work = document.createElement('canvas');
-  work.width = w;
-  work.height = h;
-  const wctx = work.getContext('2d');
-  wctx.imageSmoothingQuality = 'high';
-  wctx.drawImage(img, 0, 0, w, h);
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  const data = ctx.getImageData(0, 0, w, h);
 
-  const bitmap = await createImageBitmap(work);
-  const res = await detector.detectImage(bitmap);
-  if (!res.found) throw codedError('NO_FACE', 'No se detectó un rostro.');
-
-  const L = res.landmarks;
-  const P = (i) => [L[2 * i] * w, L[2 * i + 1] * h];
-  const oval = FACE_OVAL.map(P);
-
-  // Rectángulo del óvalo con un pequeño margen
-  let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
-  for (const [x, y] of oval) {
-    x0 = Math.min(x0, x); y0 = Math.min(y0, y);
-    x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+  // Transparencia y color medio de la parte visible
+  const d = data.data;
+  let transparent = 0;
+  let r = 0; let g = 0; let b = 0; let n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const a = d[i + 3];
+    if (a < 250) transparent++;
+    if (a >= 200) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++; }
   }
-  const pad = 0.03 * Math.max(x1 - x0, y1 - y0) + 2;
-  const bx = Math.max(0, Math.floor(x0 - pad));
-  const by = Math.max(0, Math.floor(y0 - pad));
-  const bw = Math.min(w, Math.ceil(x1 + pad)) - bx;
-  const bh = Math.min(h, Math.ceil(y1 + pad)) - by;
-  const cs = Math.min(1, MAX_CUTOUT_SIDE / Math.max(bw, bh));
-  const cw = Math.max(8, Math.round(bw * cs));
-  const ch = Math.max(8, Math.round(bh * cs));
-  const toCut = ([x, y]) => [(x - bx) * cs, (y - by) * cs];
+  if (!n) throw codedError('IMAGE_EMPTY', 'La imagen es completamente transparente o casi.');
+  const hasAlpha = transparent > (w * h) * 0.01;
 
-  const cut = document.createElement('canvas');
-  cut.width = cw;
-  cut.height = ch;
-  const cctx = cut.getContext('2d', { willReadFrequently: true });
-  cctx.imageSmoothingQuality = 'high';
-  cctx.drawImage(work, bx, by, bw, bh, 0, 0, cw, ch);
+  // Detección opcional: se coloca sobre gris neutro con margen, porque el detector
+  // necesita algo de contexto alrededor de la cara y no entiende la transparencia.
+  const pad = Math.round(0.3 * Math.max(w, h));
+  const dw = w + 2 * pad;
+  const dh = h + 2 * pad;
+  const det = document.createElement('canvas');
+  det.width = dw;
+  det.height = dh;
+  const dctx = det.getContext('2d');
+  dctx.fillStyle = '#808080';
+  dctx.fillRect(0, 0, dw, dh);
+  dctx.drawImage(c, pad, pad);
+  const res = await detector.detectImage(await createImageBitmap(det));
 
-  // Máscara del óvalo facial con borde difuminado (feather de 8 a 15 px)
-  const feather = clamp(Math.round(0.03 * Math.max(cw, ch)), 8, 15);
-  const mask = buildFeatherMask(cw, ch, oval.map(toCut), feather);
-  cctx.globalCompositeOperation = 'destination-in';
-  cctx.drawImage(mask, 0, 0);
-  cctx.globalCompositeOperation = 'source-over';
-
-  const anchors = res.anchors.map(([x, y]) => toCut([x * w, y * h]));
+  const aligned = !!(res && res.found);
+  const anchors = aligned
+    ? res.anchors.map(([x, y]) => [x * dw - pad, y * dh - pad])
+    : DEFAULT_ANCHORS.map(([x, y]) => [x * w, y * h]);
   const centroid = [
     (anchors[0][0] + anchors[1][0] + anchors[2][0]) / 3,
     (anchors[0][1] + anchors[1][1] + anchors[2][1]) / 3,
   ];
+  const mean = aligned && res.mean ? res.mean : [r / n, g / n, b / n];
 
-  // Avisos de calidad (no bloquean)
   const warnings = [];
-  if (res.faces > 1) warnings.push(`Se detectaron ${res.faces} rostros; se usará el más grande.`);
-  const nose = P(LANDMARKS.noseTip);
-  const ca = P(LANDMARKS.cheekA);
-  const cb = P(LANDMARKS.cheekB);
-  const yaw = (nose[0] - ca[0]) / ((cb[0] - ca[0]) || 1);
-  if (yaw < 0.36 || yaw > 0.64) warnings.push('El rostro no parece frontal: el resultado será mejor con una foto mirando de frente a la cámara.');
-  if (res.mean) {
-    const luma = 0.299 * res.mean[0] + 0.587 * res.mean[1] + 0.114 * res.mean[2];
-    if (luma < 60) warnings.push('La imagen parece oscura: usa una foto con mejor luz.');
-    else if (luma > 220) warnings.push('La imagen parece sobreexpuesta: usa una foto con luz más suave.');
+  if (!aligned) {
+    warnings.push('No se detectó una cara en la imagen: se centrará sobre la cara del video suponiendo que es un recorte de cara (ojos a ~42 % de la altura y boca a ~76 %). Ajusta el recorte si queda desplazada.');
+  } else if (res.faces > 1) {
+    warnings.push(`La imagen contiene ${res.faces} caras; se alineará con la más grande.`);
   }
-  const eA = P(LANDMARKS.eyeA[0]);
-  const eB = P(LANDMARKS.eyeB[1]);
-  if (Math.hypot(eB[0] - eA[0], eB[1] - eA[1]) / sc < 50) warnings.push('El rostro es pequeño o de baja resolución: el resultado puede verse borroso.');
+  if (!hasAlpha) {
+    warnings.push('La imagen no tiene transparencia: se verá como un rectángulo sobre el video. Para un resultado limpio, usa un PNG recortado con fondo transparente.');
+  }
 
   return {
     url,
-    canvas: cut,
-    data: cctx.getImageData(0, 0, cw, ch),
-    width: cw,
-    height: ch,
+    canvas: c,
+    data,
+    width: w,
+    height: h,
+    naturalWidth: iw,
+    naturalHeight: ih,
+    scale: w / iw,          // píxeles de trabajo por píxel original
     anchors,
     centroid,
-    mean: res.mean,
-    feather,
+    mean,
+    aligned,
+    hasAlpha,
     warnings,
   };
-}
-
-/**
- * Máscara con borde suave: se apilan N copias del óvalo, cada una encogida 1 px hacia
- * el centro, sumando opacidad (modo "lighter"). El resultado es una rampa lineal de
- * `feather` píxeles hacia dentro del borde. Funciona igual en todos los navegadores
- * (no depende de ctx.filter, que Safari no implementa).
- */
-function buildFeatherMask(w, h, poly, feather) {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d');
-  let cx = 0; let cy = 0;
-  for (const [x, y] of poly) { cx += x; cy += y; }
-  cx /= poly.length;
-  cy /= poly.length;
-  const steps = Math.max(1, Math.round(feather));
-  ctx.globalCompositeOperation = 'lighter';
-  ctx.fillStyle = `rgba(255,255,255,${1 / steps})`;
-  for (let i = 0; i < steps; i++) {
-    const inset = (i / steps) * feather;
-    ctx.beginPath();
-    poly.forEach(([x, y], k) => {
-      const dx = x - cx;
-      const dy = y - cy;
-      const d = Math.hypot(dx, dy) || 1;
-      const f = Math.max(0, (d - inset) / d);
-      const px = cx + dx * f;
-      const py = cy + dy * f;
-      if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    });
-    ctx.closePath();
-    ctx.fill();
-  }
-  return c;
 }
 
 /* =================================================================== paso 2: video */
@@ -961,10 +934,24 @@ class Compositor {
     this.pose = null;
     this.missed = Infinity;
     this.stats = { frames: 0, drawn: 0 };
+    this.samples = [];   // pose suavizada por tiempo del video, para los keyframes
   }
 
-  /** anchors en coordenadas del lienzo de salida, o null si no se detectó cara. */
-  update(anchors, mean) {
+  /**
+   * anchors en coordenadas del lienzo de salida, o null si no se detectó cara.
+   * t: tiempo del cuadro en el video original (s).
+   */
+  update(anchors, mean, t) {
+    this.updatePose(anchors, mean);
+    if (Number.isFinite(t)) {
+      const p = this.pose;
+      this.samples.push(this.active
+        ? { t, on: true, cx: p.cx, cy: p.cy, s: p.s, th: p.th }
+        : { t, on: false });
+    }
+  }
+
+  updatePose(anchors, mean) {
     if (anchors) {
       const m = estimateSimilarity(this.face.anchors, anchors);
       if (!this.pose || this.missed > HOLD_FRAMES) {
@@ -977,7 +964,8 @@ class Compositor {
         p.th += SMOOTH_ALPHA * wrapAngle(m.th - p.th);
       }
       this.missed = 0;
-      if (mean && this.face.mean) {
+      // El color solo se ajusta si la imagen es una foto de cara; un dibujo o máscara se deja igual.
+      if (this.face.aligned && mean && this.face.mean) {
         for (let c = 0; c < 3; c++) {
           const raw = clamp(mean[c] / Math.max(8, this.face.mean[c]), 0.55, 1.8);
           const target = 1 + COLOR_STRENGTH * (raw - 1);
@@ -1836,11 +1824,11 @@ async function runWebCodecsJob(job) {
     }
   };
 
-  const composite = (bitmap, det) => {
+  const composite = (bitmap, det, m) => {
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, OUT_W, OUT_H);
     ctx.drawImage(bitmap, rect.x, rect.y, rect.w, rect.h);
-    comp.update(det && det.found ? anchorsToCanvas(det.anchors, rect) : null, det && det.mean);
+    comp.update(det && det.found ? anchorsToCanvas(det.anchors, rect) : null, det && det.mean, m);
     comp.draw(ctx);
     if (job.opts.watermark) drawWatermark(ctx);
   };
@@ -1854,7 +1842,7 @@ async function runWebCodecsJob(job) {
     onProcessed: async (m, bitmap, det) => {
       if (!bitmap) return;
       if (hasComposite) await emitUntil(m);
-      try { composite(bitmap, det); } finally { bitmap.close(); }
+      try { composite(bitmap, det, m); } finally { bitmap.close(); }
       hasComposite = true;
       await emitUntil(m); // primer cuadro: rellena los cuadros de salida anteriores
     },
@@ -1908,8 +1896,9 @@ async function runRealtimeJob(job) {
   setDetail('Preparando la detección…');
   try {
     det.ctx.drawImage(v, 0, 0, dw, dh);
-    const { result } = await detector.detectVideo(await det.take(), job.tsBase + v.currentTime * 1000, false);
-    comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean);
+    const t0 = v.currentTime;
+    const { result } = await detector.detectVideo(await det.take(), job.tsBase + t0 * 1000, false);
+    comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean, t0);
   } catch (e) {
     console.warn('[FaceOverlay] Detección inicial fallida:', e);
   }
@@ -1949,11 +1938,12 @@ async function runRealtimeJob(job) {
     lastDetect = now;
     busy = true;
     det.ctx.drawImage(v, 0, 0, dw, dh);
-    const tMs = job.tsBase + v.currentTime * 1000;
+    const tSec = v.currentTime;
+    const tMs = job.tsBase + tSec * 1000;
     det.take()
       .then((bmp) => detector.detectVideo(bmp, tMs, false))
       .then(({ result }) => {
-        comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean);
+        comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean, tSec);
       })
       .catch((e) => console.warn('[FaceOverlay] Detección fallida:', e))
       .finally(() => { busy = false; });
@@ -2239,10 +2229,149 @@ function finishJob(job, res) {
   } catch { canShare = false; }
   el.shareBtn.hidden = !canShare;
 
+  // Rastreo para los keyframes de CapCut
+  const vw = job.video.videoWidth || state.video.width;
+  const vh = job.video.videoHeight || state.video.height;
+  try {
+    state.result.track = buildTrack(job.compositor.samples, {
+      rect: fitRect(vw, vh),
+      face: state.face,
+      videoW: vw,
+      videoH: vh,
+    });
+  } catch (e) {
+    console.error('[FaceOverlay] No se pudo preparar el rastreo:', e);
+    state.result.track = null;
+  }
+  state.result.stamp = fileStamp();
+  refreshKeyframes();
+
   goTo(5);
 }
 
+/* =================================================================== keyframes de CapCut */
+
+const kfState = { url: null, draft: null, draftName: '' };
+
+function kfOptions() {
+  const calib = Number(String(el.kfScale.value).replace(',', '.'));
+  return {
+    calib: Number.isFinite(calib) && calib > 0 ? calib : 1,
+    flipRot: el.kfFlipRot.checked,
+  };
+}
+
+function clearKeyframeLink() {
+  freeUrl(kfState.url);
+  kfState.url = null;
+  el.kfDownload.removeAttribute('href');
+  el.kfDownload.setAttribute('aria-disabled', 'true');
+}
+
+/** (Re)genera el JSON de keyframes con los ajustes actuales. */
+function refreshKeyframes() {
+  clearKeyframeLink();
+  const r = state.result;
+  const track = r && r.track;
+  if (!track) {
+    fillInfo(el.kfInfo, [['Rastreo', 'No se detectó la cara en el video: no hay keyframes.']]);
+    el.draftInput.disabled = true;
+    return;
+  }
+  el.draftInput.disabled = false;
+  const out = keyframesJson(track, { ...kfOptions(), duration: state.video.duration });
+  if (!out) {
+    fillInfo(el.kfInfo, [['Rastreo', 'Sin datos utilizables.']]);
+    return;
+  }
+  const name = `faceoverlay_keyframes_${r.stamp}.json`;
+  kfState.url = makeUrl(new Blob([out.text], { type: 'application/json' }));
+  el.kfDownload.href = kfState.url;
+  el.kfDownload.download = name;
+  el.kfDownload.removeAttribute('aria-disabled');
+  fillInfo(el.kfInfo, [
+    ['Cuadros rastreados', track.frames.length.toLocaleString('es')],
+    ['Cara visible', `${Math.round(track.coverage * 100)} % del video`],
+    ['Keyframes', `${out.count.toLocaleString('es')} (simplificados)`],
+    ['Imagen', `${track.image.width}×${track.image.height}`],
+  ]);
+}
+
+function clearDraft() {
+  kfState.draft = null;
+  kfState.draftName = '';
+  el.draftOptions.hidden = true;
+  el.draftTarget.replaceChildren();
+  el.draftVideo.replaceChildren();
+  el.draftInput.value = '';
+  hideMsg(el.draftMsg);
+}
+
+async function handleDraftFile(file) {
+  clearDraft();
+  if (!file) return;
+  if (!state.result || !state.result.track) return;
+  try {
+    if (file.size > 200 * 1024 * 1024) throw codedError('DRAFT_SCHEMA', 'El archivo es demasiado grande para ser un proyecto de CapCut.');
+    const parsed = readDraft(await file.text());
+    kfState.draft = parsed;
+    kfState.draftName = file.name;
+    const guess = guessSegments(parsed, {
+      videoName: state.video.file.name,
+      videoW: state.result.track.video.width,
+      videoH: state.result.track.video.height,
+    });
+    for (const [select, selected] of [[el.draftTarget, guess.targetId], [el.draftVideo, guess.videoId]]) {
+      select.replaceChildren(...parsed.segments.map((s) => {
+        const o = document.createElement('option');
+        o.value = s.id;
+        o.textContent = s.label;
+        o.selected = s.id === selected;
+        return o;
+      }));
+    }
+    el.draftOptions.hidden = false;
+    const canvas = parsed.canvas.width ? `${parsed.canvas.width}×${parsed.canvas.height}` : 'desconocido';
+    showMsg(el.draftMsg, 'info', `Proyecto leído: ${parsed.segments.length} clips, lienzo ${canvas}. Revisa qué clip es la imagen y cuál el video.`);
+  } catch (e) {
+    console.error(e);
+    clearDraft();
+    showMsg(el.draftMsg, 'error', friendlyError(e));
+  }
+}
+
+function applyDraft() {
+  const parsed = kfState.draft;
+  const track = state.result && state.result.track;
+  if (!parsed || !track) return;
+  try {
+    const res = injectIntoDraft(parsed, track, {
+      targetId: el.draftTarget.value,
+      videoId: el.draftVideo.value,
+      ...kfOptions(),
+    });
+    const url = makeUrl(new Blob([res.text], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = kfState.draftName || 'draft_content.json';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => freeUrl(url), 60_000);
+    showMsg(el.draftMsg, res.warnings.length ? 'warn' : 'ok', [
+      `Se insertaron ${res.count.toLocaleString('es')} keyframes y se descargó «${a.download}».`,
+      'Con CapCut cerrado, sustituye el archivo del mismo nombre en la carpeta del proyecto por el descargado y vuelve a abrir el proyecto.',
+      ...res.warnings,
+    ]);
+  } catch (e) {
+    console.error(e);
+    showMsg(el.draftMsg, 'error', friendlyError(e));
+  }
+}
+
 function clearResult() {
+  clearKeyframeLink();
+  clearDraft();
   if (!state.result) return;
   freeUrl(state.result.url);
   state.result = null;
@@ -2298,6 +2427,12 @@ el.shareBtn.addEventListener('click', async () => {
     if (e && e.name !== 'AbortError') showMsg(el.resultMsg, 'warn', 'No se pudo compartir el archivo. Usa el botón «Descargar video».');
   }
 });
+
+el.kfScale.addEventListener('change', refreshKeyframes);
+el.kfFlipRot.addEventListener('change', refreshKeyframes);
+el.kfDownload.addEventListener('click', (e) => { if (!kfState.url) e.preventDefault(); });
+el.draftInput.addEventListener('change', () => handleDraftFile(el.draftInput.files[0]));
+el.draftApply.addEventListener('click', applyDraft);
 
 el.againVideo.addEventListener('click', () => {
   clearResult();

@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="description" content="FaceOverlay superpone un rostro sobre tus videos. Todo el procesamiento ocurre en tu dispositivo.">
+  <meta name="description" content="FaceOverlay coloca una imagen sobre la cara de tus videos y exporta el rastreo como keyframes para CapCut. Todo el procesamiento ocurre en tu dispositivo.">
   <meta name="theme-color" content="#0e7490">
   <meta name="color-scheme" content="light dark">
   <meta name="mobile-web-app-capable" content="yes">
@@ -37,7 +37,7 @@
 
   <nav class="stepper-nav" aria-label="Pasos del proceso">
     <ol class="stepper" id="stepper">
-      <li data-step="1"><span class="step-num" aria-hidden="true">1</span><span class="step-label">Rostro</span></li>
+      <li data-step="1"><span class="step-num" aria-hidden="true">1</span><span class="step-label">Imagen</span></li>
       <li data-step="2"><span class="step-num" aria-hidden="true">2</span><span class="step-label">Video</span></li>
       <li data-step="3"><span class="step-num" aria-hidden="true">3</span><span class="step-label">Consentimiento</span></li>
       <li data-step="4"><span class="step-num" aria-hidden="true">4</span><span class="step-label">Procesar</span></li>
@@ -51,23 +51,19 @@
 
     <!-- PASO 1: ROSTRO -->
     <section id="step-1" class="step card" aria-labelledby="h-step-1">
-      <h2 id="h-step-1" tabindex="-1">1. Elige el rostro</h2>
-      <p class="hint">Usa una foto <strong>frontal</strong>, con <strong>buena luz</strong> y sin nada que tape la cara (gafas oscuras, mano, cabello). Solo rostros propios o de personas que dieron su consentimiento.</p>
+      <h2 id="h-step-1" tabindex="-1">1. Sube la imagen</h2>
+      <p class="hint">Sube la imagen <strong>ya recortada</strong>, mejor en <strong>PNG con fondo transparente</strong>. FaceOverlay no la recorta: la coloca tal cual sobre la cara del video. Solo rostros propios o de personas que dieron su consentimiento.</p>
 
-      <input id="face-input" class="file-input" type="file" accept="image/jpeg,image/png,image/webp">
+      <input id="face-input" class="file-input" type="file" accept="image/png,image/webp,image/jpeg">
       <label for="face-input" class="file-label">
         <span class="btn btn-primary btn-block">Elegir imagen</span>
-        <span class="file-meta">JPG, PNG o WebP</span>
+        <span class="file-meta">PNG o WebP con transparencia (también JPG)</span>
       </label>
 
-      <div id="face-preview" class="preview-grid" hidden>
+      <div id="face-preview" class="image-preview" hidden>
         <figure>
-          <img id="face-img" alt="Imagen del rostro elegida">
-          <figcaption>Imagen elegida</figcaption>
-        </figure>
-        <figure>
-          <canvas id="face-cutout" role="img" aria-label="Rostro recortado que se superpondrá en el video"></canvas>
-          <figcaption>Rostro recortado</figcaption>
+          <img id="face-img" class="checkerboard" alt="Imagen que se colocará sobre la cara del video">
+          <figcaption>Imagen que se usará</figcaption>
         </figure>
       </div>
 
@@ -194,6 +190,54 @@
         <a id="download-link" class="btn btn-primary btn-block" href="#" download>Descargar video</a>
         <button id="share-btn" class="btn btn-block" type="button" hidden>Compartir o guardar en el dispositivo</button>
       </div>
+
+      <section class="kf-panel" aria-labelledby="h-kf">
+        <h3 id="h-kf">Keyframes de rastreo para CapCut</h3>
+        <p class="hint">El seguimiento de la cara también se exporta como keyframes (posición, escala, rotación y opacidad) para animar tu imagen como superposición en CapCut.</p>
+        <dl id="kf-info" class="info-list"></dl>
+
+        <label class="field" for="kf-scale">
+          <span>Ajuste de escala (calibración)</span>
+          <input id="kf-scale" type="number" inputmode="decimal" min="0.05" max="20" step="0.01" value="1">
+          <small>Si en CapCut la imagen queda más grande o más pequeña que la cara, multiplica por este factor (por ejemplo 0,8 o 1,2).</small>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="kf-flip-rot">
+          <span>Invertir el sentido de la rotación (si en CapCut la imagen gira al revés que la cabeza)</span>
+        </label>
+
+        <div class="actions actions-stack">
+          <a id="kf-download" class="btn btn-block" href="#" download>Descargar keyframes (JSON)</a>
+        </div>
+
+        <h4>Insertar en un proyecto de CapCut (escritorio)</h4>
+        <ol class="kf-steps">
+          <li>En CapCut pon el video original en la pista principal y la <strong>misma imagen</strong> encima como superposición, en el tramo donde quieras el seguimiento. Guarda y <strong>cierra CapCut</strong>.</li>
+          <li>Haz una <strong>copia de seguridad</strong> de la carpeta del proyecto.</li>
+          <li>Elige aquí su archivo <code>draft_content.json</code> (o <code>draft_info.json</code>).</li>
+        </ol>
+        <input id="draft-input" class="file-input" type="file" accept=".json,application/json">
+        <label for="draft-input" class="file-label">
+          <span class="btn btn-block">Elegir draft_content.json</span>
+          <span class="file-meta">Se lee en tu dispositivo; no se envía a ningún sitio</span>
+        </label>
+
+        <div id="draft-options" hidden>
+          <label class="field" for="draft-target">
+            <span>Clip de la imagen (recibirá los keyframes)</span>
+            <select id="draft-target"></select>
+          </label>
+          <label class="field" for="draft-video">
+            <span>Clip del video rastreado</span>
+            <select id="draft-video"></select>
+          </label>
+          <div class="actions actions-stack">
+            <button id="draft-apply" class="btn btn-primary btn-block" type="button">Insertar keyframes y descargar el proyecto</button>
+          </div>
+        </div>
+        <div id="draft-msg" class="msg" role="status" aria-live="polite" hidden></div>
+      </section>
+
       <div class="actions">
         <button id="again-video" class="btn" type="button">Usar otro video</button>
         <button id="restart" class="btn" type="button">Empezar de nuevo</button>
@@ -203,7 +247,7 @@
     <details class="card about">
       <summary>¿Cómo protege FaceOverlay tu privacidad?</summary>
       <ul>
-        <li>La detección del rostro (MediaPipe), la composición y la codificación del video se hacen <strong>en tu dispositivo</strong>.</li>
+        <li>La detección del rostro (MediaPipe), la composición, la codificación del video y la edición del proyecto de CapCut se hacen <strong>en tu dispositivo</strong>.</li>
         <li>No se envía ninguna imagen, video ni dato a ningún servidor. No hay analítica, cookies ni telemetría.</li>
         <li>La página bloquea cualquier conexión a otros dominios, incluidas las métricas de uso que la librería MediaPipe intenta enviar por defecto.</li>
         <li>Tus archivos solo existen en la memoria de esta pestaña y se liberan al terminar o al empezar de nuevo. No se guardan en el almacenamiento del navegador.</li>

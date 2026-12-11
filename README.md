@@ -1,0 +1,370 @@
+# FaceOverlay
+
+Aplicación web progresiva (PWA) que coloca una imagen sobre la cara de un video y exporta el
+rastreo como **keyframes para CapCut**. Funciona en el
+navegador del móvil (Android e iOS) y del ordenador, sin instalar nada y **sin enviar
+ningún archivo a ningún servidor**: todo se procesa en tu dispositivo.
+
+Es una superposición simple, no una transferencia de gestos. **La app no recorta la imagen**:
+la subes ya recortada (idealmente un PNG con fondo transparente) y se coloca tal cual sobre la
+cara del video en cada cuadro, siguiendo su posición, tamaño y giro. Además del video
+resultante, el seguimiento se puede exportar como keyframes de posición, escala, rotación y
+opacidad para animar la misma imagen en CapCut.
+
+> **Tus archivos nunca salen de tu dispositivo.**
+
+---
+
+## Uso responsable y consentimiento
+
+FaceOverlay es una herramienta para **proyectos personales con tu propio rostro o con el de
+personas que te dieron su consentimiento**. Antes de procesar, la app pide confirmar
+explícitamente cuatro puntos:
+
+1. La cara de la imagen es tuya o esa persona te dio su consentimiento explícito.
+2. Tienes derecho a usar el video y las personas que aparecen en él están de acuerdo.
+3. No usarás el resultado para engañar, suplantar a nadie, acosar, difamar ni crear
+   contenido sexual o político engañoso.
+4. Si lo compartes, dirás que es un video editado.
+
+Por defecto el video lleva la marca visible **«Editado con IA»** en una esquina. Se puede
+quitar en el paso de consentimiento, pero recomendamos dejarla. El nombre del archivo
+siempre incluye `_AI_`.
+
+No uses esta herramienta con rostros de otras personas sin su permiso, ni para crear
+contenido que pueda confundirse con un hecho real. En muchos países eso es ilegal.
+
+---
+
+## Privacidad
+
+- **Procesamiento local.** La detección de rostros (MediaPipe), la composición, la
+  codificación del video y la edición del proyecto de CapCut ocurren en el navegador. No hay
+  servidor de procesamiento.
+- **Sin CDN en tiempo de ejecución.** Todas las dependencias están en el propio repositorio
+  (`vendor/` y `models/`) y se sirven desde el mismo sitio que la app.
+- **Content-Security-Policy estricta** en `index.html`:
+  `default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:`.
+  Además añade `object-src 'none'; base-uri 'self'; form-action 'none'`. No hay scripts ni
+  estilos en línea.
+- **Bloqueo activo de conexiones externas.** MediaPipe Tasks Vision 1.3.0 trae un registrador
+  de métricas que, cada 60 s, envía datos de uso a `https://odml.pa.googleapis.com/v1/log`.
+  Su propio README lo dice: «MediaPipe Tasks APIs send metrics… to Google». FaceOverlay lo
+  impide así:
+  - Instala un bloqueo de red en la página **y en el Web Worker**. Los workers no heredan la
+    CSP de una etiqueta `<meta>`, y GitHub Pages no permite enviar cabeceras HTTP propias.
+  - El bloqueo intercepta `fetch`, `XMLHttpRequest`, `sendBeacon`, `WebSocket` y
+    `EventSource` y rechaza cualquier dirección que no sea del propio sitio, `blob:` o
+    `data:`.
+  - La petición falla dentro del navegador (nunca sale a la red) y MediaPipe desactiva su
+    registrador. En la consola verás una sola vez:
+    `[FaceOverlay] Conexión externa bloqueada: https://odml.pa.googleapis.com/v1/log`.
+- **Sin analítica, cookies, `localStorage` ni telemetría.** Las imágenes y los videos solo
+  existen en la memoria de la pestaña.
+- **Blobs liberados.** Cada URL `blob:` creada (vistas previas, resultado) se libera con
+  `URL.revokeObjectURL` al terminar, al empezar de nuevo o al cerrar la página.
+- **Caché sin conexión solo de la app.** El *service worker* guarda los archivos de la
+  aplicación (incluidos el modelo y el WASM) para funcionar sin conexión. Nunca guarda tus
+  fotos ni videos: se leen como `blob:` y no pasan por él.
+
+Puedes comprobarlo tú mismo: abre las herramientas de desarrollo (F12) → pestaña **Red** y
+procesa un video. Solo aparecen peticiones al propio sitio y a direcciones `blob:`.
+
+---
+
+## Cómo funciona
+
+1. **Imagen.** Se usa tal cual, sin recortarla (el recorte se hace fuera de la app), y conserva
+   su transparencia. Si la imagen contiene una cara, se detectan una vez sus ojos y su boca
+   (MediaPipe Face Landmarker, modo IMAGE) para alinearla con precisión. Si no la contiene
+   (máscara, dibujo, recorte muy ajustado), se suponen las proporciones típicas de una cara
+   de frente: ojos al 42 % de la altura y boca al 76 %.
+2. **Video.** Detecta los puntos faciales en cada cuadro (modo VIDEO) dentro de un Web Worker
+   con OffscreenCanvas. Si el navegador no lo admite, la detección se hace en la página.
+   - Usa la cara más grande del cuadro.
+   - Calcula una transformación de similitud (traslación, escala uniforme y rotación) a
+     partir de los centros de los ojos y el punto medio de la boca.
+   - Suaviza posición, escala y giro con una media móvil exponencial (α = 0,6).
+   - Si la imagen es una foto de cara, iguala de forma sencilla el brillo y el tono medio de la
+     piel. Los dibujos y máscaras conservan sus colores.
+   - Si en un cuadro no hay cara, mantiene la última posición hasta 10 cuadros; después deja
+     el cuadro original.
+3. **Salida.** Genera un video de 1280×720 (sin deformar; añade franjas negras si hace
+   falta) a 30 fps, conservando el audio original.
+4. **Keyframes para CapCut.** La pose suavizada de cada cuadro se convierte en keyframes y se
+   simplifica (Ramer–Douglas–Peucker) para quedarse con unos pocos cientos. Ver
+   [Keyframes para CapCut](#keyframes-para-capcut).
+
+### Modos de procesamiento
+
+| Modo | Cuándo se usa | Resultado |
+|---|---|---|
+| **Principal (WebCodecs)** | Navegadores con `VideoEncoder` H.264, por ejemplo Chrome y Edge (escritorio y Android) o Safari 16.4+ | MP4 (H.264 + AAC) generado cuadro por cuadro con `mp4-muxer`. No depende del tiempo real: si el equipo es lento, simplemente tarda más. |
+| **Compatible (MediaRecorder)** | Sin WebCodecs, o cuando no hay forma de conservar el audio en el modo principal | El video se reproduce en tiempo real en un lienzo y se graba con `canvas.captureStream(30)` + la pista de audio. Normalmente WebM (en Safari puede ser MP4). |
+
+**Audio en el modo principal:**
+
+- MP4/MOV con audio AAC: se **copia sin recomprimir**, mediante un lector ISO-BMFF propio.
+- Otros formatos (por ejemplo WebM/Opus): se decodifican en el dispositivo y se recodifican a
+  AAC (u Opus si el navegador no codifica AAC).
+- Si no hay manera de conservar el audio, la app cambia al modo compatible.
+
+**Memoria:** el video se procesa en flujo. Solo hay unos pocos cuadros en memoria a la vez, y
+el MP4 se va escribiendo por partes. Si el navegador no llega a mostrar algún cuadro durante
+la reproducción (equipo sobrecargado, ventana tapada), la app lo recupera con una búsqueda
+exacta, así que el resultado no se salta cuadros.
+
+---
+
+## Estructura de archivos
+
+```
+faceoverlay/
+├── index.html              Interfaz (5 pasos) y Content-Security-Policy
+├── styles.css              Estilos mobile-first, modo oscuro, alto contraste
+├── app.js                  Lógica: flujo, composición, codificación, audio, PWA
+├── capcut.js               Conversión del rastreo a keyframes e inserción en draft_content.json
+├── worker.js               Detección con MediaPipe (Web Worker) + bloqueo de red
+├── sw.js                   Service worker (caché para uso sin conexión)
+├── manifest.json           Manifiesto de la PWA
+├── .nojekyll               Evita que GitHub Pages procese el sitio con Jekyll
+├── icons/                  icon.svg, icon-192.png, icon-512.png, icon-maskable-512.png, apple-touch-icon.png
+├── models/
+│   └── face_landmarker.task             (se descarga con el script)
+├── vendor/
+│   ├── mediapipe/                       (se descarga con el script)
+│   │   ├── vision_bundle.mjs
+│   │   ├── wasm/vision_wasm_module_internal.js
+│   │   ├── wasm/vision_wasm_module_internal.wasm
+│   │   ├── LICENSE
+│   │   └── NOTICE
+│   └── mp4-muxer/                       (se descarga con el script)
+│       ├── mp4-muxer.mjs
+│       └── LICENSE
+├── scripts/
+│   ├── descargar-dependencias.ps1       Windows
+│   └── descargar-dependencias.sh        macOS / Linux
+├── README.md
+└── PRUEBAS.md              Lista de pruebas
+```
+
+---
+
+## 1. Descargar las dependencias (una sola vez)
+
+Las versiones están **fijadas** y cada archivo se verifica con su hash SHA-256. Si un hash no
+coincide, el script se detiene sin copiar nada.
+
+| Dependencia | Versión | Origen |
+|---|---|---|
+| `@mediapipe/tasks-vision` (JS + WASM) | 1.3.0 | registro oficial de npm |
+| `mp4-muxer` | 5.2.2 | registro oficial de npm |
+| Modelo `face_landmarker.task` | float16 / 1 | `storage.googleapis.com/mediapipe-models` |
+
+Desde la carpeta `faceoverlay/`:
+
+**Windows (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\descargar-dependencias.ps1
+```
+
+**macOS / Linux:**
+
+```bash
+bash scripts/descargar-dependencias.sh
+```
+
+Se necesita `tar`, que viene incluido en Windows 10+, macOS y Linux. En macOS/Linux también
+hace falta `curl` y `sha256sum` o `shasum`.
+
+<details>
+<summary>Descarga manual (sin scripts)</summary>
+
+1. Descarga y descomprime `https://registry.npmjs.org/@mediapipe/tasks-vision/-/tasks-vision-1.3.0.tgz`.
+   Copia `package/vision_bundle.mjs`, `package/wasm/vision_wasm_module_internal.js`,
+   `package/wasm/vision_wasm_module_internal.wasm`, `package/LICENSE` y `package/NOTICE` a
+   `vendor/mediapipe/`, manteniendo la subcarpeta `wasm/`.
+2. Descarga y descomprime `https://registry.npmjs.org/mp4-muxer/-/mp4-muxer-5.2.2.tgz`.
+   Copia `package/build/mp4-muxer.mjs` y `package/LICENSE` a `vendor/mp4-muxer/`.
+3. Descarga
+   `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`
+   a `models/face_landmarker.task`.
+4. Comprueba los hashes SHA-256, que están en la tabla `$Files` de
+   `scripts/descargar-dependencias.ps1`.
+
+</details>
+
+Estas descargas solo ocurren al preparar el repositorio. La aplicación publicada nunca
+descarga nada de otros dominios.
+
+---
+
+## 2. Probar en local
+
+La app debe servirse por HTTP; abrir `index.html` con doble clic (`file://`) **no funciona**,
+porque los módulos, los workers y el service worker lo impiden. Desde la carpeta
+`faceoverlay/`, elige una opción:
+
+```bash
+python -m http.server 8080
+```
+
+y abre <http://localhost:8080/>. O bien:
+
+```bash
+npx serve .
+```
+
+y abre la dirección que indique (normalmente <http://localhost:3000/>).
+
+`localhost` cuenta como contexto seguro, así que funcionan WebCodecs, el service worker y el
+Wake Lock.
+
+**Si algo falla al cargar:**
+
+- *Error de tipo MIME con archivos `.mjs` o `.js`.* Algunas versiones antiguas de Python, o un
+  registro de Windows con `.js` asociado a `text/plain`, sirven los módulos con un tipo
+  incorrecto. Actualiza Python o usa `npx serve`.
+- *La app sigue mostrando una versión vieja.* El service worker usa primero su caché. En
+  DevTools → Aplicación → Service workers, marca «Update on reload» o pulsa «Unregister» y
+  recarga.
+
+### Probar en el móvil
+
+WebCodecs y el service worker necesitan **HTTPS** (o `localhost`). Una dirección de red local
+como `http://192.168.1.20:8080` no es un contexto seguro: la app funcionará en modo compatible
+y sin uso sin conexión. Opciones:
+
+- **Lo más sencillo:** publicarla en GitHub Pages (HTTPS) y abrirla desde el móvil.
+- **Android con cable:** activa la depuración USB, ejecuta `adb reverse tcp:8080 tcp:8080` y
+  abre `http://localhost:8080/` en Chrome del teléfono.
+- **iPhone/iPad:** usa una URL HTTPS (GitHub Pages u otro alojamiento con HTTPS).
+
+---
+
+## 3. Publicar en GitHub Pages
+
+Todas las rutas son relativas, así que la app funciona en un subdirectorio como
+`https://usuario.github.io/faceoverlay/`.
+
+1. Crea un repositorio llamado `faceoverlay`.
+2. Ejecuta el script de dependencias y **sube también `vendor/` y `models/`**, ya que forman
+   parte de la app. Pesan unos 20 MB; el archivo más grande es el WASM, de 15 MB, por debajo
+   del límite de 100 MB de GitHub.
+
+   ```bash
+   git init
+   git add .
+   git commit -m "FaceOverlay"
+   git branch -M main
+   git remote add origin https://github.com/usuario/faceoverlay.git
+   git push -u origin main
+   ```
+
+3. En GitHub: **Settings → Pages → Build and deployment → Source: Deploy from a branch →
+   Branch: `main` / `(root)` → Save.**
+4. En uno o dos minutos estará en `https://usuario.github.io/faceoverlay/`.
+
+Si la app está dentro de una subcarpeta del repositorio, publica esa carpeta (por ejemplo,
+renómbrala a `docs/` y elige `main` / `/docs`).
+
+La primera visita descarga unos 20 MB, sobre todo el motor WASM y el modelo. Después la app
+funciona sin conexión y, en el móvil, se puede instalar con «Añadir a pantalla de inicio».
+
+### Publicar una actualización
+
+Cambia `VERSION` en `sw.js` (por ejemplo `'1.0.1'`) cada vez que publiques cambios. El
+navegador descargará la versión nueva y la app mostrará el aviso «Hay una nueva versión»
+con el botón **Actualizar**. La caché de cada copia de la app lleva el nombre de su carpeta,
+así que varias apps del mismo `usuario.github.io` no se interfieren.
+
+---
+
+## Formatos y límites
+
+- **Imagen:** PNG o WebP con transparencia (también JPG, que se verá como un rectángulo).
+  La app avisa si no tiene transparencia, si no encuentra una cara en ella o si tiene varias,
+  y la rechaza si es transparente por completo.
+- **Video:** MP4, WebM o MOV de **10 minutos como máximo**. Los videos más largos se rechazan
+  con un mensaje que indica su duración.
+- **Salida:** `faceoverlay_AI_AAAA-MM-DD_HH-MM-SS.mp4`, o `.webm` en modo compatible, y
+  `faceoverlay_keyframes_AAAA-MM-DD_HH-MM-SS.json`.
+- Durante el proceso se muestra el porcentaje, el cuadro actual y el tiempo restante. Puedes
+  **cancelar** en cualquier momento, y la pantalla se mantiene encendida con Wake Lock si el
+  navegador lo permite.
+
+## Limitaciones conocidas
+
+- **No cambies de pestaña ni bloquees el teléfono mientras procesa.** Los navegadores frenan o
+  pausan las pestañas en segundo plano. La app pausa el trabajo y lo retoma al volver, pero
+  en modo compatible el tiempo real es imprescindible.
+- **Modo compatible:**
+  - El audio puede quedar desfasado unos 0,1 s respecto a la imagen, por cómo graba
+    MediaRecorder.
+  - Los WebM que genera Chrome no indican su duración. Se reproducen bien, pero algunos
+    reproductores no muestran la barra de tiempo hasta el final.
+  - Durante el procesamiento el video avanza a velocidad normal: tarda lo mismo que dura.
+- **Videos HEVC del iPhone:** si el navegador no puede decodificarlos (por ejemplo, Chrome en
+  Windows sin la extensión HEVC), graba con *Ajustes → Cámara → Formatos → Más compatible*,
+  o convierte el video a H.264.
+- **Videos de 5 a 10 minutos en el móvil:** pueden tardar varios minutos y calentar el
+  dispositivo. Conéctalo al cargador.
+- Es una superposición 2D: con perfiles muy girados, oclusiones (manos, pelo) o cambios
+  bruscos de luz, el resultado se nota más.
+
+## Keyframes para CapCut
+
+En el último paso, debajo del video, está la sección **Keyframes de rastreo para CapCut**:
+
+- **Descargar keyframes (JSON):** archivo con el bloque `common_keyframes` listo para copiar.
+  Supone que el lienzo de CapCut tiene la proporción del video y que la imagen empieza a la
+  vez que el video.
+- **Insertar en un proyecto (CapCut de escritorio):**
+  1. En CapCut pon el video original en la pista principal y la **misma imagen** encima como
+     superposición. Guarda y **cierra CapCut**.
+  2. Haz una copia de seguridad de la carpeta del proyecto.
+  3. Elige su `draft_content.json` (o `draft_info.json`). La app propone qué clip es la
+     imagen y cuál el video; revísalo.
+  4. Pulsa **Insertar keyframes y descargar el proyecto** y sustituye el archivo original por
+     el descargado. Vuelve a abrir el proyecto.
+
+  La inserción tiene en cuenta el tamaño del lienzo, la escala y la posición del clip de
+  video, el recorte de inicio (`source_timerange`), la velocidad y el momento en que empieza
+  la imagen. Solo sustituye los keyframes de posición, escala, rotación y opacidad del clip de
+  la imagen; el resto del proyecto queda igual.
+
+Formato que se escribe en el segmento de la imagen:
+
+| Propiedad | Valor |
+|---|---|
+| `KFTypePositionX` / `KFTypePositionY` | Centro de la imagen normalizado al lienzo: -1..1, origen en el centro, Y hacia arriba |
+| `KFTypeScaleX` / `KFTypeScaleY` | 1 = imagen ajustada al lienzo, multiplicado por el ajuste de calibración |
+| `KFTypeRotation` | Grados (sentido horario; se puede invertir) |
+| `KFTypeAlpha` | 1 con cara, 0 cuando se pierde |
+
+`time_offset` va en microsegundos desde el inicio del clip de la imagen y la curva es
+`Line`. Si el proyecto ya tiene algún keyframe, se copia su estructura para los nuevos.
+
+**Limitaciones:**
+
+- El formato del proyecto de CapCut no es público. La estructura se ha probado con un proyecto
+  de ejemplo, **no con uno real**. Prueba primero con una copia.
+- Las versiones recientes de CapCut para PC **cifran** el proyecto: en ese caso la app no
+  puede leerlo y lo indica. CapCut para móvil guarda los proyectos en una carpeta privada a la
+  que el navegador no tiene acceso.
+- La escala 1 de CapCut y el sentido de la rotación son supuestos. Si la imagen queda más
+  grande o más pequeña que la cara, cambia **Ajuste de escala**. Si gira al revés, marca
+  **Invertir el sentido de la rotación**.
+- Si el clip de video está girado, volteado o tiene sus propios keyframes, la app avisa: esos
+  cambios no se tienen en cuenta.
+
+## Licencias de terceros
+
+- **MediaPipe Tasks Vision** y el modelo **Face Landmarker**: Apache License 2.0
+  (`vendor/mediapipe/LICENSE` y `vendor/mediapipe/NOTICE`).
+- **mp4-muxer**: MIT (`vendor/mp4-muxer/LICENSE`).
+
+## Pruebas
+
+La lista de comprobaciones está en [PRUEBAS.md](PRUEBAS.md).
