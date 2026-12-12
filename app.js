@@ -35,6 +35,7 @@ const AUDIO_BITRATE = 128_000;
 const KEYFRAME_EVERY = FPS * 2;       // un cuadro clave cada 2 s
 const MAX_IN_FLIGHT = 4;              // cuadros capturados pendientes antes de pausar el video
 const ANALYSIS_MAX_W = 640;           // ancho de los cuadros que se analizan
+const ANALYSIS_FPS = 15;              // instantes por segundo que se analizan (fase 1)
 const REALTIME_PREROLL_MS = 800;      // modo compatible: tiempo para que arranque el codificador
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
   || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
@@ -218,6 +219,26 @@ function waitEvent(target, okEvent, { errorEvent = 'error', errorCode = 'VIDEO_D
   });
 }
 
+/**
+ * v.play() sin tratar como fallo su interrupción (AbortError): ocurre cuando una pausa o una
+ * recarga llega antes de que empiece la reproducción, algo habitual en los móviles porque la
+ * app pausa el video para no adelantarse al procesamiento. Quien vigila la reproducción la
+ * reanuda después. Los demás errores se pasan a onFail (o se lanzan).
+ */
+function playSafe(v, onFail) {
+  let p;
+  try { p = v.play(); } catch (e) { p = Promise.reject(e); }
+  if (!p || typeof p.then !== 'function') return Promise.resolve();
+  return p.catch((e) => {
+    if (e && e.name === 'AbortError') {
+      console.info('[FaceOverlay] Reproducción interrumpida (se reanudará):', e.message);
+      return;
+    }
+    if (onFail) onFail(e);
+    else throw e;
+  });
+}
+
 /** Describe el error de un elemento <video> (para el detalle técnico). */
 function mediaErrorInfo(v) {
   const err = v && v.error;
@@ -296,6 +317,7 @@ function friendlyError(e) {
       return 'Formato de imagen no soportado. Usa un archivo JPG, PNG o WebP.';
     case 'VIDEO_FORMAT':
     case 'VIDEO_DECODE':
+    case 'DECODER':
       return 'Este navegador no puede leer el video (formato o códec no soportado). Prueba con un MP4 en H.264. En iPhone: Ajustes › Cámara › Formatos › «Más compatible».';
     case 'TOO_LONG':
       return msg;
@@ -308,7 +330,10 @@ function friendlyError(e) {
     default:
       break;
   }
-  if (name === 'AbortError') return 'Proceso cancelado.';
+  // Una cancelación del usuario se informa aparte; un AbortError aquí lo provocó el navegador.
+  if (name === 'AbortError') {
+    return 'El navegador interrumpió la reproducción del video. Vuelve a intentarlo; si se repite, cierra otras apps y pestañas y mantén la pantalla encendida.';
+  }
   if (isMemoryError(e)) {
     return 'Memoria insuficiente para procesar este video. Cierra otras pestañas o aplicaciones, o prueba con un video más corto o de menor resolución.';
   }
@@ -865,13 +890,7 @@ function pickRecorderMime() {
 }
 
 /** Decide cómo conservar el audio en el modo WebCodecs. */
-async function planAudio(file) {
-  let movie = null;
-  try {
-    movie = await parseMp4(file);
-  } catch (e) {
-    console.warn('[FaceOverlay] No se pudo analizar el contenedor:', e);
-  }
+async function planAudio(file, movie) {
   if (movie && !movie.fragmented) {
     if (!movie.audio) return { kind: 'none', note: 'El video no tiene pista de audio.' };
     if (movie.audio.codec === 'aac' && movie.audio.n > 0) return { kind: 'copy', track: movie.audio };
@@ -889,23 +908,33 @@ async function computePlan(video) {
   if (!caps.secure) {
     notes.push('La página no se abrió con HTTPS ni desde localhost: WebCodecs y el uso sin conexión no están disponibles.');
   }
+  let movie = null;
+  try {
+    movie = await parseMp4(video.file);
+  } catch (e) {
+    console.warn('[FaceOverlay] No se pudo analizar el contenedor:', e);
+  }
+  // Lectura directa de los cuadros (sin reproducir) si el navegador puede decodificar el video.
+  const decode = await planDecode(movie, video);
+  if (!decode.ok) console.info(`[FaceOverlay] Lectura directa no disponible: ${decode.reason}.`);
+
   let videoConfig = null;
-  if (caps.secure && caps.webcodecs && caps.rvfc) videoConfig = await pickVideoEncoderConfig();
+  if (caps.secure && caps.webcodecs && (caps.rvfc || decode.ok)) videoConfig = await pickVideoEncoderConfig();
 
   if (videoConfig) {
-    let audio = await planAudio(video.file);
+    let audio = await planAudio(video.file, movie);
     if (audio.kind === 'realtime') {
       if (caps.mediaRecorder) {
         notes.push(`${audio.note} Se usará el modo compatible en tiempo real para conservar el audio original.`);
-        return { mode: 'realtime', audio: { kind: 'stream' }, recorderMime: pickRecorderMime(), notes };
+        return { mode: 'realtime', audio: { kind: 'stream' }, recorderMime: pickRecorderMime(), decode, notes };
       }
       audio = { kind: 'none', note: `${audio.note} El resultado no tendrá sonido.` };
     }
-    return { mode: 'webcodecs', videoConfig, audio, notes };
+    return { mode: 'webcodecs', videoConfig, audio, decode, notes };
   }
   if (caps.mediaRecorder) {
     notes.push('Este navegador no admite la codificación H.264 con WebCodecs: se usará el modo compatible, que reproduce el video en tiempo real mientras lo graba.');
-    return { mode: 'realtime', audio: { kind: 'stream' }, recorderMime: pickRecorderMime(), notes };
+    return { mode: 'realtime', audio: { kind: 'stream' }, recorderMime: pickRecorderMime(), decode, notes };
   }
   return { mode: null, notes, error: codedError('UNSUPPORTED', 'Sin WebCodecs ni MediaRecorder.') };
 }
@@ -954,6 +983,11 @@ function enterProcessStep() {
     ['Salida', `${OUT_W}×${OUT_H} · ${FPS} fps`],
     ['Modo', plan.mode === 'webcodecs' ? 'WebCodecs (cuadro por cuadro)' : 'Compatible (tiempo real)'],
     ['Audio', audioText],
+    ['Lectura del video', plan.decode && plan.decode.ok
+      ? (plan.mode === 'webcodecs'
+        ? `Directa (${plan.decode.label}): sin reproducir, más rápida`
+        : `Análisis directo (${plan.decode.label}); la grabación va en tiempo real`)
+      : 'Reproduciendo el video'],
     ['Marca visible', el.optWatermark.checked ? 'Sí' : 'No'],
   ]);
   hideMsg(el.processMsg);
@@ -1188,11 +1222,12 @@ function parseMovie(b, hdr, fileSize) {
     return true;
   });
   let audio = null;
+  let video = null;
   for (const [s, e] of traks) {
-    const t = parseAudioTrak(b, s, e, movieTimescale, fileSize);
-    if (t) { audio = t; break; }
+    if (!audio) audio = parseAudioTrak(b, s, e, movieTimescale, fileSize);
+    if (!video) video = parseVideoTrak(b, s, e, movieTimescale, fileSize);
   }
-  return { fragmented, audio };
+  return { fragmented, audio, video };
 }
 
 function parseEsds(b, start, end) {
@@ -1283,12 +1318,25 @@ function parseAudioTrak(b, s, e, movieTimescale, fileSize) {
     }
   }
 
+  const table = readSampleTable(b, get, fileSize, 1024);
+  if (!table) return { codec: 'other', n: 0 };
+  const { n, sizes, offsets, dts, durs } = table;
+  const { delay, mediaStart } = readEditList(b, s, e, movieTimescale);
+  return { codec, format, asc, channels, sampleRate, timescale, n, sizes, offsets, dts, durs, delay, mediaStart };
+}
+
+/**
+ * Tabla de muestras de una pista (stbl): tamaño, posición en el archivo, tiempo de
+ * decodificación y duración de cada muestra; para video también el desfase de composición
+ * (ctts) y qué muestras son cuadros clave (stss).
+ */
+function readSampleTable(b, get, fileSize, fallbackDur) {
   const stts = get('stts');
   const stsc = get('stsc');
   const stsz = get('stsz');
   const stco = get('stco');
   const co64 = get('co64');
-  if (!stts || !stsc || !stsz || !(stco || co64)) return { codec: 'other', n: 0 };
+  if (!stts || !stsc || !stsz || !(stco || co64)) return null;
 
   // Tamaños
   const fixed = u32(b, stsz[0] + 4);
@@ -1307,7 +1355,7 @@ function parseAudioTrak(b, s, e, movieTimescale, fileSize) {
     const delta = u32(b, stts[0] + 12 + 8 * j);
     for (let c = 0; c < count && k < n; c++) { dts[k] = t; durs[k] = delta; t += delta; k++; }
   }
-  for (; k < n; k++) { dts[k] = t; durs[k] = durs[k - 1] || 1024; t += durs[k]; }
+  for (; k < n; k++) { dts[k] = t; durs[k] = durs[k - 1] || fallbackDur; t += durs[k]; }
 
   // Posición de cada muestra en el archivo
   const chunkCount = stco ? u32(b, stco[0] + 4) : u32(b, co64[0] + 4);
@@ -1330,7 +1378,38 @@ function parseAudioTrak(b, s, e, movieTimescale, fileSize) {
   n = Math.min(n, si);
   while (n > 0 && offsets[n - 1] + sizes[n - 1] > fileSize) n--; // archivo truncado
 
-  // Lista de edición: retardo inicial y descarte del "priming" del codificador AAC
+  // Desfase de composición (cuadros B): pts = dts + ctts
+  let cts = null;
+  const ctts = get('ctts');
+  if (ctts) {
+    cts = new Int32Array(n);
+    const signed = b[ctts[0]] === 1;
+    const count = u32(b, ctts[0] + 4);
+    let q = 0;
+    for (let j = 0; j < count && q < n; j++) {
+      const c = u32(b, ctts[0] + 8 + 8 * j);
+      const off = signed ? i32(b, ctts[0] + 12 + 8 * j) : u32(b, ctts[0] + 12 + 8 * j);
+      for (let r = 0; r < c && q < n; r++) cts[q++] = off;
+    }
+  }
+
+  // Cuadros clave (sin stss, todas las muestras lo son)
+  let sync = null;
+  const stss = get('stss');
+  if (stss) {
+    sync = new Uint8Array(n);
+    const count = u32(b, stss[0] + 4);
+    for (let j = 0; j < count; j++) {
+      const idx = u32(b, stss[0] + 8 + 4 * j) - 1;
+      if (idx >= 0 && idx < n) sync[idx] = 1;
+    }
+  }
+
+  return { n, sizes, offsets, dts, durs, cts, sync };
+}
+
+/** Lista de edición: retardo inicial (tramos vacíos) e instante de la pista donde empieza. */
+function readEditList(b, s, e, movieTimescale) {
   let delay = 0;
   let mediaStart = 0;
   const elst = findBox(b, s, e, ['edts', 'elst']);
@@ -1347,8 +1426,103 @@ function parseAudioTrak(b, s, e, movieTimescale, fileSize) {
       break;
     }
   }
+  return { delay, mediaStart };
+}
 
-  return { codec, format, asc, channels, sampleRate, timescale, n, sizes, offsets, dts, durs, delay, mediaStart };
+const hex2 = (x) => x.toString(16).padStart(2, '0');
+const dec2 = (x) => String(x).padStart(2, '0');
+
+/** Cadena de códec de WebCodecs a partir de la caja de configuración del MP4. */
+function videoCodecString(format, box, b) {
+  const [s, e] = box.range;
+  if (box.type === 'avcC' && e - s >= 4) {
+    return `${format === 'avc3' ? 'avc3' : 'avc1'}.${hex2(b[s + 1])}${hex2(b[s + 2])}${hex2(b[s + 3])}`;
+  }
+  if (box.type === 'hvcC' && e - s >= 13) {
+    const space = ['', 'A', 'B', 'C'][b[s + 1] >> 6];
+    const tier = (b[s + 1] >> 5) & 1 ? 'H' : 'L';
+    const profile = b[s + 1] & 0x1f;
+    let compat = u32(b, s + 2);
+    let rev = 0;
+    for (let i = 0; i < 32; i++) { rev = (rev << 1) | (compat & 1); compat >>>= 1; }
+    const level = b[s + 12];
+    const cons = [];
+    for (let i = 6; i < 12; i++) cons.push(b[s + i]);
+    while (cons.length && cons[cons.length - 1] === 0) cons.pop();
+    const tail = cons.map((x) => x.toString(16).toUpperCase()).join('.');
+    const prefix = format === 'hev1' ? 'hev1' : 'hvc1';
+    return `${prefix}.${space}${profile}.${(rev >>> 0).toString(16).toUpperCase()}.${tier}${level}${tail ? `.${tail}` : ''}`;
+  }
+  if (box.type === 'vpcC' && e - s >= 7) {
+    return `vp09.${dec2(b[s + 4])}.${dec2(b[s + 5])}.${dec2(b[s + 6] >> 4)}`;
+  }
+  if (box.type === 'av1C' && e - s >= 4) {
+    const profile = b[s + 1] >> 5;
+    const level = b[s + 1] & 0x1f;
+    const tier = b[s + 2] >> 7 ? 'H' : 'M';
+    const high = (b[s + 2] >> 6) & 1;
+    const twelve = (b[s + 2] >> 5) & 1;
+    return `av01.${profile}.${dec2(level)}${tier}.${dec2(high ? (twelve ? 12 : 10) : 8)}`;
+  }
+  return null;
+}
+
+/** Giro de presentación (0, 90, 180 o 270, sentido horario) según la matriz de tkhd. */
+function trackRotation(b, s, e) {
+  const tkhd = findBox(b, s, e, ['tkhd']);
+  if (!tkhd) return 0;
+  const p = tkhd[0] + (b[tkhd[0]] === 1 ? 52 : 40);
+  if (p + 16 > tkhd[1]) return 0;
+  const a = i32(b, p) / 65536;
+  const bb = i32(b, p + 4) / 65536;
+  const deg = Math.round((Math.atan2(bb, a) * 180) / Math.PI / 90) * 90;
+  return ((deg % 360) + 360) % 360;
+}
+
+/** Devuelve la pista de video con su configuración para VideoDecoder, o null. */
+function parseVideoTrak(b, s, e, movieTimescale, fileSize) {
+  const mdia = findBox(b, s, e, ['mdia']);
+  if (!mdia) return null;
+  const hdlr = findBox(b, mdia[0], mdia[1], ['hdlr']);
+  if (!hdlr || fourcc(b, hdlr[0] + 8) !== 'vide') return null;
+  const mdhd = findBox(b, mdia[0], mdia[1], ['mdhd']);
+  const stbl = findBox(b, mdia[0], mdia[1], ['minf', 'stbl']);
+  if (!mdhd || !stbl) return { supported: false, reason: 'pista incompleta' };
+  const timescale = b[mdhd[0]] === 1 ? u32(b, mdhd[0] + 20) : u32(b, mdhd[0] + 12);
+  const get = (t) => findBox(b, stbl[0], stbl[1], [t]);
+
+  const stsd = get('stsd');
+  if (!stsd || u32(b, stsd[0] + 4) < 1) return { supported: false, reason: 'sin descripción' };
+  const entry = stsd[0] + 8;
+  const entryEnd = Math.min(stsd[1], entry + u32(b, entry));
+  const format = fourcc(b, entry + 4);
+  const codedWidth = u16(b, entry + 32);
+  const codedHeight = u16(b, entry + 34);
+  let box = null;
+  forEachBox(b, entry + 86, entryEnd, (type, cs, ce) => {
+    if (/^(avcC|hvcC|vpcC|av1C)$/.test(type)) { box = { type, range: [cs, ce] }; return false; }
+    return true;
+  });
+  const codec = box ? videoCodecString(format, box, b) : null;
+  if (!codec) return { supported: false, reason: `códec ${format}` };
+
+  const table = readSampleTable(b, get, fileSize, Math.max(1, Math.round(timescale / 30)));
+  if (!table || !table.n) return { supported: false, reason: 'sin muestras' };
+  const { delay, mediaStart } = readEditList(b, s, e, movieTimescale);
+  return {
+    supported: true,
+    format,
+    codec,
+    // vpcC no se pasa como descripción; avcC/hvcC/av1C sí.
+    description: box.type === 'vpcC' ? null : b.slice(box.range[0], box.range[1]),
+    codedWidth,
+    codedHeight,
+    rotation: trackRotation(b, s, e),
+    timescale,
+    delay,
+    mediaStart,
+    ...table,
+  };
 }
 
 /** Copia las muestras AAC originales al MP4 de salida, sin decodificar ni recomprimir. */
@@ -1558,6 +1732,10 @@ class PlaybackCapture {
     // keepBitmap: entregar el cuadro para dibujarlo (fase de generación).
     const detect = this.opts.detect !== false;
     const keepBitmap = this.opts.keepBitmap !== false;
+    // fps: instantes que se necesitan (i/fps). 30 para generar el video, 15 para el análisis.
+    const fps = this.opts.fps || FPS;
+    // Velocidad adaptativa: se reproduce más rápido mientras el equipo no pierde cuadros.
+    const adaptive = this.opts.adaptiveRate === true;
     const cap = makeCaptureCanvas(width, height);
     // Con el detector en el hilo principal, cada detección bloquea la página mientras el video
     // sigue avanzando y se perderían cuadros: se pausa tras cada cuadro capturado.
@@ -1595,6 +1773,7 @@ class PlaybackCapture {
         listeners.forEach((off) => off());
         clearInterval(watchdog);
         try { v.pause(); } catch { /* nada */ }
+        try { v.playbackRate = 1; } catch { /* nada */ }
         for (const item of queue) item.resultP.then((r) => r.bitmap && r.bitmap.close(), () => {});
         queue.length = 0;
         drainWaiters.splice(0).forEach((fn) => fn());
@@ -1608,22 +1787,76 @@ class PlaybackCapture {
         if (!finished && ended && !recovering && !consuming && queue.length === 0) {
           cleanup();
           if (recovered) console.info(`[FaceOverlay] ${recovered} cuadros recuperados con búsqueda exacta.`);
-          resolve({ captured, recovered });
+          if (adaptive) console.info(`[FaceOverlay] Velocidad de reproducción: ×${rateLog.join(' → ×')} (máx. ×${RATES[maxRateIdx]}) · ${workMs.toFixed(1)} ms por cuadro.`);
+          resolve({ captured, recovered, maxRate: RATES[maxRateIdx] });
         }
       };
       const resumeIfPossible = () => {
         if (finished || ended || hidden || recovering || !bpPaused || queue.length > resumeAt) return;
         bpPaused = false;
-        v.play().catch(fail);
+        playSafe(v, fail);
       };
 
       // ¿Algún cuadro de salida (t = i/30) mostrará este cuadro de origen?
       const needed = (m) => {
-        const i = Math.ceil(m * FPS - 1e-6);
+        const i = Math.ceil(m * fps - 1e-6);
         if (captured === 0) return true;
         if (i >= totalOut) return false;
         if (!interval) return true;
-        return i / FPS < m + interval * 0.98;
+        return i / fps < m + interval * 0.98;
+      };
+
+      // ---- velocidad de reproducción adaptativa
+      const RATES = [1, 1.5, 2, 3, 4];
+      let rateIdx = 0;
+      let maxRateIdx = 0;
+      let cleanSince = performance.now(); // desde cuándo no se pierden cuadros
+      let ceiling = RATES.length - 1;     // tope temporal tras perder cuadros
+      let ceilingUntil = 0;
+      let bpPauses = 0;                   // pausas por estar el procesamiento al límite
+      let rateChangedAt = 0;
+      let workMs = 0;                     // tiempo medio de procesamiento por cuadro (ms)
+      const addWork = (ms) => { workMs = workMs ? workMs * 0.9 + ms * 0.1 : ms; };
+      const rateLog = [1];
+      // Tiempo dedicado a recuperar cuadros perdidos (búsquedas exactas) en los últimos 3 s.
+      // Recuperar unos pocos cuadros cuesta poco; si se lleva mucho tiempo, conviene ir más despacio.
+      const recLog = [];
+      const recoveryShare = (now) => {
+        while (recLog.length && now - recLog[0][0] > 3000) recLog.shift();
+        return recLog.reduce((a, r) => a + r[1], 0) / 3000;
+      };
+      const applyRate = () => {
+        rateChangedAt = performance.now();
+        rateLog.push(RATES[rateIdx]);
+        try { v.playbackRate = RATES[rateIdx]; } catch { /* sin cambio de velocidad */ }
+      };
+      // Se baja un escalón y no se vuelve a intentar esa velocidad en 60 s: así, en los equipos
+      // en los que ir más rápido no compensa, el coste de probar es pequeño.
+      const slowDown = () => {
+        const now = performance.now();
+        cleanSince = now;
+        if (!adaptive || rateIdx === 0) return;
+        ceiling = rateIdx - 1;
+        ceilingUntil = now + 60000;
+        rateIdx = ceiling;
+        applyRate();
+      };
+      const maybeSpeedUp = (now) => {
+        if (!adaptive || v.paused) { bpPauses = 0; return; }
+        const top = now < ceilingUntil ? ceiling : RATES.length - 1;
+        // Si el procesamiento ya va al límite (pausas frecuentes), ir más rápido no ayuda.
+        const busy = bpPauses > 2;
+        bpPauses = 0;
+        if (busy || rateIdx >= top || now - rateChangedAt < 900 || now - cleanSince < 900) return;
+        if (recoveryShare(now) > 0.1) return;
+        // Margen: con la velocidad siguiente, ¿qué parte del tiempo se iría en procesar cuadros?
+        // Si pasa de ~45 %, el navegador empezaría a saltarse cuadros y no compensa.
+        const perSec = Math.min(fps, interval ? 1 / interval : fps);
+        if (RATES[rateIdx + 1] * perSec * (workMs / 1000) > 0.45) return;
+        rateIdx++;
+        maxRateIdx = Math.max(maxRateIdx, rateIdx);
+        cleanSince = now;
+        applyRate();
       };
 
       const pump = async () => {
@@ -1637,7 +1870,9 @@ class PlaybackCapture {
             drainWaiters.splice(0).forEach((fn) => fn());
             if (finished) { if (r.bitmap) r.bitmap.close(); break; }
             if (r.error) console.warn('[FaceOverlay] Detección fallida en un cuadro:', r.error);
+            const w0 = performance.now();
             await onProcessed(item.m, r.bitmap, r.result);
+            addWork(performance.now() - w0 + (item.captureMs || 0));
             resumeIfPossible();
           }
         } catch (e) {
@@ -1651,8 +1886,10 @@ class PlaybackCapture {
 
       // Copia el cuadro que muestra ahora el video y lo pone en cola para detectar el rostro.
       const capture = (m) => {
+        const c0 = performance.now();
         cap.ctx.drawImage(v, 0, 0, width, height);
         const bitmapP = cap.take();
+        const captureMs = performance.now() - c0;
         let resultP;
         if (detect) {
           resultP = this.chain.then(() => bitmapP).then((bmp) => detector.detectVideo(bmp, tsBase + m * 1000, keepBitmap));
@@ -1660,7 +1897,7 @@ class PlaybackCapture {
         } else {
           resultP = bitmapP.then((bmp) => ({ result: null, bitmap: bmp, error: null }));
         }
-        queue.push({ m, resultP });
+        queue.push({ m, resultP, captureMs });
         captured++;
         pump();
       };
@@ -1668,9 +1905,9 @@ class PlaybackCapture {
       // Instantes de salida (i/30) posteriores a `from` y anteriores a `to` que deberían mostrar
       // un cuadro de origen que no se llegó a capturar.
       const missingTargets = (from, to) => {
-        const start = from < 0 ? 0 : from + (interval || 1 / FPS) * 0.9;
+        const start = from < 0 ? 0 : from + (interval || 1 / fps) * 0.9;
         const list = [];
-        for (let i = Math.ceil(start * FPS - 1e-6); i < totalOut && i / FPS < to - 1e-6; i++) list.push(i / FPS);
+        for (let i = Math.ceil(start * fps - 1e-6); i < totalOut && i / fps < to - 1e-6; i++) list.push(i / fps);
         return list;
       };
 
@@ -1679,6 +1916,8 @@ class PlaybackCapture {
       // Es más lento que reproducir, pero el resultado no se salta cuadros.
       const recover = async (targets) => {
         recovering = true;
+        const recStart = performance.now();
+        const atEnd = v.ended;
         v.pause();
         try {
           for (const t of targets) {
@@ -1697,6 +1936,11 @@ class PlaybackCapture {
           recovering = false;
           lastPF = -1;
           lastDropped = droppedFrames();
+        }
+        if (adaptive && !atEnd) {
+          const now = performance.now();
+          recLog.push([now, now - recStart]);
+          if (recoveryShare(now) > 0.25) slowDown();
         }
         bpPaused = true;
         resumeIfPossible();
@@ -1737,6 +1981,7 @@ class PlaybackCapture {
             lastDropped = dropped;
           }
           if (!recovering && queue.length >= maxInFlight && !v.paused) {
+            bpPauses++;
             bpPaused = true;
             v.pause();
           }
@@ -1779,6 +2024,8 @@ class PlaybackCapture {
           lastDropped = droppedFrames();
           lastMove = performance.now();
           if (finished) return;
+          slowDown();
+          applyRate(); // load() vuelve a la velocidad normal
           v.requestVideoFrameCallback(onFrame);
           bpPaused = true;
           resumeIfPossible();
@@ -1799,24 +2046,256 @@ class PlaybackCapture {
           // Vuelve al último cuadro procesado para no perder los que pasaron en segundo plano.
           if (lastM >= 0) v.currentTime = lastM;
           if (bpPaused) resumeIfPossible();
-          else v.play().catch(fail);
+          else playSafe(v, fail);
         }
       });
       if (signal) on(signal, 'abort', () => fail(signal.reason || abortError()));
 
       watchdog = setInterval(() => {
-        if (finished || v.paused || hidden || ended || recovering) { lastMove = performance.now(); return; }
-        if (v.currentTime !== lastCT) { lastCT = v.currentTime; lastMove = performance.now(); return; }
-        const stuck = performance.now() - lastMove;
+        const now = performance.now();
+        if (finished || hidden || ended || recovering || v.ended) { lastMove = now; return; }
+        maybeSpeedUp(now);
+        if (v.paused) {
+          // Pausa que nadie pidió (p. ej. un play() interrumpido): se reanuda.
+          if (bpPaused) lastMove = now;
+          else if (now - lastMove > 2500) { lastMove = now; playSafe(v, fail); }
+          return;
+        }
+        if (v.currentTime !== lastCT) { lastCT = v.currentTime; lastMove = now; return; }
+        const stuck = now - lastMove;
         if (stuck > 4000 && v.duration - v.currentTime < 0.5) { ended = true; maybeFinish(); return; }
         if (stuck > 30000) { fail(codedError('VIDEO_STALL', 'El video dejó de avanzar.')); return; }
-        if (stuck > 8000) v.play().catch(() => {});
+        if (stuck > 8000) playSafe(v, () => {});
       }, 1000);
 
       v.requestVideoFrameCallback(onFrame);
-      v.play().catch(fail);
+      playSafe(v, fail);
     });
   }
+}
+
+/* =================================================================== lectura directa (WebCodecs) */
+
+/**
+ * Prepara la lectura directa de un MP4/MOV: los cuadros se decodifican con VideoDecoder sin
+ * reproducir el video, tan rápido como lo permita el equipo. Devuelve null si no es posible
+ * (otro contenedor, MP4 fragmentado, códec no soportado…); entonces se reproduce el video.
+ */
+async function planDecode(movie, video) {
+  if (!caps.secure || typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+    return { ok: false, reason: 'el navegador no tiene VideoDecoder' };
+  }
+  if (!movie) return { ok: false, reason: 'no es MP4/MOV' };
+  if (movie.fragmented) return { ok: false, reason: 'MP4 fragmentado' };
+  const t = movie.video;
+  if (!t) return { ok: false, reason: 'sin pista de video' };
+  if (!t.supported) return { ok: false, reason: t.reason };
+  const config = {
+    codec: t.codec,
+    codedWidth: t.codedWidth || undefined,
+    codedHeight: t.codedHeight || undefined,
+    ...(t.description ? { description: t.description } : {}),
+  };
+  try {
+    const { supported } = await VideoDecoder.isConfigSupported(config);
+    if (!supported) return { ok: false, reason: `códec ${t.codec} no soportado` };
+  } catch (e) {
+    return { ok: false, reason: `códec ${t.codec}: ${e.message}` };
+  }
+  // El giro de la pista debe cuadrar con lo que muestra el navegador.
+  const swapped = t.rotation % 180 === 90;
+  const w = swapped ? t.codedHeight : t.codedWidth;
+  const h = swapped ? t.codedWidth : t.codedHeight;
+  if (w && h && video.width && video.height && Math.abs(w / h - video.width / video.height) > 0.05) {
+    return { ok: false, reason: `proporción inesperada (${w}×${h} frente a ${video.width}×${video.height})` };
+  }
+  return { ok: true, track: t, config, label: t.codec.split('.')[0].toUpperCase() };
+}
+
+/** Cuadros del video decodificados en orden de presentación: { m (s), frame (VideoFrame) }. */
+class Mp4FrameSource {
+  constructor(file, decode, duration) {
+    this.file = file;
+    this.t = decode.track;
+    this.config = decode.config;
+    this.duration = duration;
+    const t = this.t;
+    // Instante de presentación (s) de cada muestra, como lo cuenta el reproductor.
+    this.times = new Float64Array(t.n);
+    for (let i = 0; i < t.n; i++) {
+      const pts = t.dts[i] + (t.cts ? t.cts[i] : 0) - t.mediaStart;
+      this.times[i] = pts / t.timescale + t.delay;
+    }
+    this.sorted = Float64Array.from(this.times).sort();
+  }
+
+  /** Instante del cuadro siguiente al que empieza en m (o el final del video). */
+  nextTime(m) {
+    const a = this.sorted;
+    let lo = 0;
+    let hi = a.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (a[mid] <= m + 2e-6) lo = mid + 1; else hi = mid; // m viene redondeado a µs
+    }
+    return lo < a.length ? a[lo] : Math.max(this.duration, m + 1e-3);
+  }
+
+  async *frames(signal) {
+    const t = this.t;
+    const out = [];
+    let failure = null;
+    let wake = null;
+    const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+    const decoder = new VideoDecoder({
+      output: (frame) => { out.push(frame); notify(); },
+      error: (e) => { failure = failure || e; notify(); },
+    });
+    decoder.addEventListener('dequeue', notify);
+    decoder.configure(this.config);
+
+    // Lectura por bloques de muestras contiguas (máx. 8 MB) para no pedir el archivo trozo a trozo.
+    let buf = null;
+    let bufStart = 0;
+    let bufEnd = 0;
+    const sampleBytes = async (i) => {
+      const start = t.offsets[i];
+      const end = start + t.sizes[i];
+      if (!buf || start < bufStart || end > bufEnd) {
+        let j = i;
+        let last = end;
+        while (j + 1 < t.n && t.offsets[j + 1] >= start && t.offsets[j + 1] + t.sizes[j + 1] - start <= 8 * 1024 * 1024) {
+          j++;
+          last = Math.max(last, t.offsets[j] + t.sizes[j]);
+        }
+        buf = await readBytes(this.file, start, last);
+        bufStart = start;
+        bufEnd = last;
+      }
+      return buf.subarray(start - bufStart, end - bufStart);
+    };
+
+    let i = 0;
+    let flushed = false;
+    let flushing = false;
+    try {
+      while (true) {
+        if (failure) throw codedError('DECODER', `VideoDecoder: ${failure.message || failure}`, failure);
+        checkAbort(signal);
+        if (out.length) {
+          const frame = out.shift();
+          const m = frame.timestamp / 1e6;
+          if (m < -1e-4) { frame.close(); continue; } // antes del inicio (lista de edición)
+          yield { m, frame };
+          continue;
+        }
+        if (i < t.n && decoder.decodeQueueSize < 4) {
+          const data = await sampleBytes(i);
+          const key = i === 0 || !t.sync || t.sync[i] === 1;
+          decoder.decode(new EncodedVideoChunk({
+            type: key ? 'key' : 'delta',
+            timestamp: Math.round(this.times[i] * 1e6),
+            duration: Math.round((t.durs[i] / t.timescale) * 1e6),
+            data,
+          }));
+          i++;
+          continue;
+        }
+        if (i >= t.n && !flushing) {
+          flushing = true;
+          decoder.flush().then(() => { flushed = true; notify(); }, (e) => { failure = failure || e; notify(); });
+          continue;
+        }
+        if (flushed && !out.length) break;
+        await new Promise((r) => { wake = r; setTimeout(r, 50); });
+      }
+    } finally {
+      for (const f of out.splice(0)) f.close();
+      try { if (decoder.state !== 'closed') decoder.close(); } catch { /* cerrado */ }
+    }
+  }
+}
+
+/**
+ * Igual que PlaybackCapture, pero con los cuadros de Mp4FrameSource: no depende de la
+ * reproducción, así que no pierde cuadros ni tiene que esperar al tiempo real.
+ */
+class DecoderCapture {
+  constructor(source, opts) {
+    this.source = source;
+    this.opts = opts;
+  }
+
+  async run() {
+    const { width, height, totalOut, signal, tsBase, onProcessed, onPreview } = this.opts;
+    const detect = this.opts.detect !== false;
+    const keepBitmap = this.opts.keepBitmap !== false;
+    const fps = this.opts.fps || FPS;
+    const rotation = this.source.t.rotation;
+    const swapped = rotation % 180 === 90;
+    const cap = makeCaptureCanvas(width, height);
+    const queue = [];
+    let chain = Promise.resolve();
+    let captured = 0;
+
+    const drain = async () => {
+      const item = queue.shift();
+      const r = await item.resultP;
+      if (r.error) console.warn('[FaceOverlay] Detección fallida en un cuadro:', r.error);
+      await onProcessed(item.m, r.bitmap, r.result);
+    };
+
+    try {
+      for await (const { m, frame } of this.source.frames(signal)) {
+        // ¿Algún instante i/fps mostrará este cuadro? (hasta que empiece el siguiente)
+        const i = Math.ceil(m * fps - 1e-6);
+        const needed = captured === 0 || (i < totalOut && i / fps < this.source.nextTime(m) - 1e-6);
+        if (!needed) { frame.close(); continue; }
+        const ctx = cap.ctx;
+        try {
+          if (rotation) {
+            ctx.save();
+            ctx.translate(width / 2, height / 2);
+            ctx.rotate((rotation * Math.PI) / 180);
+            const dw = swapped ? height : width;
+            const dh = swapped ? width : height;
+            ctx.drawImage(frame, -dw / 2, -dh / 2, dw, dh);
+            ctx.restore();
+          } else {
+            ctx.drawImage(frame, 0, 0, width, height);
+          }
+        } finally {
+          frame.close();
+        }
+        if (onPreview) onPreview(ctx.canvas, m);
+        const bitmapP = cap.take();
+        let resultP;
+        if (detect) {
+          resultP = chain.then(() => bitmapP).then((bmp) => detector.detectVideo(bmp, tsBase + m * 1000, keepBitmap));
+          chain = resultP.catch(() => {});
+        } else {
+          resultP = bitmapP.then((bmp) => ({ result: null, bitmap: bmp, error: null }));
+        }
+        queue.push({ m, resultP });
+        captured++;
+        while (queue.length >= MAX_IN_FLIGHT) await drain();
+      }
+      while (queue.length) await drain();
+    } finally {
+      for (const item of queue.splice(0)) item.resultP.then((r) => r.bitmap && r.bitmap.close(), () => {});
+    }
+    if (!captured) throw codedError('DECODER', 'El decodificador no entregó ningún cuadro.');
+    return { captured, recovered: 0 };
+  }
+}
+
+/** Elige cómo obtener los cuadros: lectura directa si se puede; si no, reproduciendo el video. */
+function makeCapture(job, opts) {
+  if (job.decode && job.decode.ok) {
+    const src = new Mp4FrameSource(state.video.file, job.decode, state.video.duration);
+    return new DecoderCapture(src, opts);
+  }
+  return new PlaybackCapture(job.video, opts);
 }
 
 /* =================================================================== trabajo: WebCodecs */
@@ -1906,13 +2385,15 @@ async function runWebCodecsJob(job) {
     if (job.opts.watermark) drawWatermark(ctx);
   };
 
-  const capture = new PlaybackCapture(v, {
+  const capture = makeCapture(job, {
     width: rect.w,
     height: rect.h,
     totalOut,
     signal,
     tsBase: job.tsBase,
     detect: false,
+    // Sin velocidad adaptativa: esta fase necesita todos los cuadros y, al acelerar, el
+    // navegador empieza a saltárselos; recuperarlos cuesta más de lo que se gana.
     onProcessed: async (m, bitmap) => {
       if (!bitmap) return;
       if (hasComposite) await emitUntil(m);
@@ -1998,7 +2479,7 @@ async function runRealtimeJob(job) {
       if (recorder.state === 'recording') recorder.pause();
     } else if (running) {
       if (recorder.state === 'paused') recorder.resume();
-      v.play().catch(() => {});
+      playSafe(v, () => {});
     }
   };
   document.addEventListener('visibilitychange', onVis);
@@ -2018,7 +2499,12 @@ async function runRealtimeJob(job) {
   if (signal.aborted) throw codedError('CANCELLED', 'Cancelado por el usuario.');
   const endedP = waitEvent(v, 'ended', { signal });
   schedule();
-  await v.play();
+  // Si el navegador interrumpe el inicio de la reproducción, se reintenta.
+  for (let i = 0; i < 5 && v.paused && !v.ended; i++) {
+    await playSafe(v);
+    if (v.paused && !v.ended) await sleep(400);
+    checkAbort(signal);
+  }
   setDetail('Grabando en tiempo real…');
   await endedP;
   running = false;
@@ -2038,12 +2524,17 @@ async function runRealtimeJob(job) {
 
 /* =================================================================== fase 1: análisis */
 
-/** Vista previa del análisis: el cuadro con los puntos de la cara que se van detectando. */
-function drawAnalysisPreview(v, rect, det) {
+/**
+ * Vista previa del análisis: el cuadro (src: video o lienzo; null = el que ya está dibujado)
+ * con los puntos de la cara que se van detectando.
+ */
+function drawAnalysisPreview(src, rect, det) {
   const ctx = outCtx;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, OUT_W, OUT_H);
-  try { ctx.drawImage(v, rect.x, rect.y, rect.w, rect.h); } catch { /* cuadro no disponible */ }
+  if (src) {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, OUT_W, OUT_H);
+    try { ctx.drawImage(src, rect.x, rect.y, rect.w, rect.h); } catch { /* cuadro no disponible */ }
+  }
   if (!det || !det.found) return;
   const pts = det.anchors.map(([x, y]) => [rect.x + x * rect.w, rect.y + y * rect.h]);
   ctx.save();
@@ -2073,18 +2564,45 @@ async function runAnalysis(job) {
   const dw = Math.min(ANALYSIS_MAX_W, vw);
   const dh = Math.max(2, Math.round((vh * dw) / vw));
   const rect = fitRect(vw, vh);
-  const totalOut = Math.max(1, Math.ceil(state.video.duration * FPS - 1e-3));
+  // Se analizan 15 instantes por segundo: los keyframes son pocos y el suavizado no necesita más.
+  const totalOut = Math.max(1, Math.ceil(state.video.duration * ANALYSIS_FPS - 1e-3));
   const samples = [];
   let lastPreview = 0;
+  const direct = !!(job.decode && job.decode.ok);
+  let previewM = -1;
   const record = (m, det) => {
     const ok = det && det.found;
     samples.push({ t: m, anchors: ok ? det.anchors.map(([x, y]) => [x * vw, y * vh]) : null, mean: ok ? det.mean : null });
+    if (direct) {
+      // Lectura directa: se muestra la copia guardada del cuadro junto con sus puntos.
+      if (m === previewM) {
+        drawAnalysisPreview(previewBuf.canvas, rect, det);
+        previewM = -1;
+        lastPreview = performance.now();
+      }
+      return;
+    }
     const now = performance.now();
     if (now - lastPreview > 66) { lastPreview = now; drawAnalysisPreview(v, rect, det); }
   };
+  // La decodificación va por delante de la detección: se guarda una copia del cuadro
+  // elegido para la vista previa hasta que lleguen sus puntos.
+  let previewBuf = null;
+  const onPreview = (canvas, m) => {
+    if (previewM >= 0 || performance.now() - lastPreview < 66) return;
+    if (!previewBuf) {
+      const c = document.createElement('canvas');
+      c.width = canvas.width;
+      c.height = canvas.height;
+      previewBuf = { canvas: c, ctx: c.getContext('2d', { alpha: false }) };
+    }
+    previewBuf.ctx.drawImage(canvas, 0, 0);
+    previewM = m;
+  };
 
-  if (caps.rvfc) {
-    const capture = new PlaybackCapture(v, {
+  if (direct || caps.rvfc) {
+    const capture = makeCapture(job, {
+      onPreview,
       width: dw,
       height: dh,
       totalOut,
@@ -2092,9 +2610,11 @@ async function runAnalysis(job) {
       tsBase: job.tsBase,
       detect: true,
       keepBitmap: false,
+      fps: ANALYSIS_FPS,
+      adaptiveRate: true,
       onProcessed: (m, _bitmap, det) => {
         record(m, det);
-        job.progress(Math.min(totalOut, Math.round(m * FPS) + 1), totalOut);
+        job.progress(Math.min(totalOut, Math.round(m * ANALYSIS_FPS) + 1), totalOut);
       },
     });
     await capture.run();
@@ -2125,12 +2645,17 @@ async function runAnalysis(job) {
           .catch((e) => console.warn('[FaceOverlay] Detección fallida:', e))
           .finally(() => { busy = false; });
       }
+      // Pausa no pedida (reproducción interrumpida o pestaña recuperada): se reanuda.
+      if (v.paused && !v.ended && !document.hidden) {
+        if (++pausedTicks % 60 === 0) playSafe(v, finish);
+      } else pausedTicks = 0;
       job.progress(Math.min(totalOut, Math.round(v.currentTime * FPS)), totalOut);
       requestAnimationFrame(tick);
     };
+    let pausedTicks = 0;
     v.addEventListener('ended', () => setTimeout(() => finish(), 400), { once: true });
     v.addEventListener('error', () => finish(codedError('VIDEO_DECODE', 'Error al decodificar el video.')), { once: true });
-    v.play().then(() => requestAnimationFrame(tick), finish);
+    playSafe(v, finish).then(() => requestAnimationFrame(tick));
   });
   return samples;
 }
@@ -2421,6 +2946,7 @@ function startJob() {
     controller: new AbortController(),
     cleanup: [],
     notes: [...plan.notes],
+    decode: plan.decode || null,
     t0: performance.now(),
     tsBase: 0,
     done: false,
@@ -2475,11 +3001,28 @@ async function runJob(job) {
     if (!v.videoWidth) throw codedError('VIDEO_DECODE', 'Sin pista de video.');
     drawPlaceholder();
 
+    // Si la lectura directa (VideoDecoder) falla en este dispositivo, se repite la fase
+    // reproduciendo el video.
+    const withFallback = async (fn) => {
+      try {
+        return await fn();
+      } catch (e) {
+        if (signal.aborted || !(e && e.code === 'DECODER') || !(job.decode && job.decode.ok) || !caps.rvfc) throw e;
+        console.warn('[FaceOverlay] La lectura directa falló; se reproducirá el video:', e);
+        job.decode = { ok: false, reason: e.message };
+        job.notes.push('La lectura directa del video falló en este dispositivo: se usó la reproducción, que es más lenta.');
+        await seekVideo(v, 0, signal);
+        return fn();
+      }
+    };
+
     // Fase 1: análisis del movimiento de la cara → keyframes
     job.phase = { offset: 0, span: 0.5, label: 'Fase 1 de 2: analizando el movimiento' };
-    await detector.resetVideo();
-    job.tsBase = 0;
-    const samples = await runAnalysis(job);
+    const samples = await withFallback(async () => {
+      await detector.resetVideo();
+      job.tsBase = 0;
+      return runAnalysis(job);
+    });
     setDetail('Calculando los keyframes…');
     await sleep(0);
     job.motion = analyzeMotion(samples, { face: state.face, level: job.opts.level });
@@ -2499,7 +3042,7 @@ async function runJob(job) {
       label: job.plan.mode === 'webcodecs' ? 'Fase 2 de 2: generando el video' : 'Fase 2 de 2: grabando en tiempo real',
     };
 
-    const res = job.plan.mode === 'webcodecs' ? await runWebCodecsJob(job) : await runRealtimeJob(job);
+    const res = job.plan.mode === 'webcodecs' ? await withFallback(() => runWebCodecsJob(job)) : await runRealtimeJob(job);
     finishJob(job, res);
   } catch (e) {
     if (signal.aborted) {
@@ -2507,9 +3050,9 @@ async function runJob(job) {
     } else {
       console.error(e);
       let text = friendlyError(e);
-      if (e && (e.code === 'VIDEO_DECODE' || e.code === 'VIDEO_STALL' || e.code === 'TIMEOUT')) {
+      if (e && (e.code === 'VIDEO_DECODE' || e.code === 'VIDEO_STALL' || e.code === 'TIMEOUT' || e.name === 'AbortError')) {
         const phase = job.phase ? job.phase.label.replace(/:.*/, '') : 'preparación';
-        const detail = e.detail || mediaErrorInfo(v);
+        const detail = e.detail || (e.name === 'AbortError' ? `AbortError: ${e.message}` : mediaErrorInfo(v));
         text += ` Detalle técnico: ${phase} · ${detail} · ${state.video.width}×${state.video.height}.`;
         if (e.code === 'VIDEO_DECODE') {
           text += ' Si el video se ve bien en el paso 2, cierra otras apps y pestañas y vuelve a intentarlo.';

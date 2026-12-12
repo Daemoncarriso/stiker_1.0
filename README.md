@@ -80,9 +80,13 @@ procesa un video. Solo aparecen peticiones al propio sitio y a direcciones `blob
    (máscara, dibujo, recorte muy ajustado), se suponen las proporciones típicas de una cara
    de frente: ojos al 42 % de la altura y boca al 76 %.
 2. **Fase 1: análisis del movimiento.** Antes de generar nada, la app recorre todo el video y
-   detecta los puntos faciales en cada cuadro (MediaPipe, modo VIDEO, en un Web Worker con
-   OffscreenCanvas o, si no se admite, en la página). La vista previa muestra los puntos
-   detectados. Con la trayectoria completa:
+   detecta los puntos faciales 15 veces por segundo (MediaPipe, modo VIDEO, en un Web Worker
+   con OffscreenCanvas o, si no se admite, en la página). Como los keyframes son pocos, no
+   hace falta analizar todos los cuadros, y así la detección hace la mitad de trabajo. Los cuadros
+   se obtienen por **lectura directa** cuando se puede (ver más abajo). Si no, el video se
+   reproduce, más rápido mientras el equipo da abasto (velocidad adaptativa de ×1 a ×4); si
+   empieza a perder cuadros y recuperarlos lleva más del 25 % del tiempo, baja la velocidad. La
+   vista previa muestra los puntos detectados. Con la trayectoria completa:
    - Calcula la pose de cada cuadro (posición, escala uniforme y giro) a partir de los centros
      de los ojos y el punto medio de la boca.
    - Descarta las detecciones erróneas (saltos que se alejan de la mediana de sus vecinos más
@@ -100,6 +104,8 @@ procesa un video. Solo aparecen peticiones al propio sitio y a direcciones `blob
      (recomendado) o *Máxima precisión*.
 3. **Fase 2: composición.** Cada cuadro de salida se dibuja con la pose interpolada entre
    esos keyframes, **igual que lo hará CapCut**. El video y los keyframes exportados coinciden.
+   Esta fase necesita todos los cuadros: con lectura directa va tan rápido como el equipo
+   pueda; reproduciendo el video, a velocidad normal (×1).
    - Si la imagen es una foto de cara, iguala de forma sencilla el brillo y el tono medio de la
      piel. Los dibujos y máscaras conservan sus colores.
    - Donde no hay cara la imagen se oculta.
@@ -117,6 +123,18 @@ procesa un video. Solo aparecen peticiones al propio sitio y a direcciones `blob
 |---|---|---|
 | **Principal (WebCodecs)** | Navegadores con `VideoEncoder` H.264, por ejemplo Chrome y Edge (escritorio y Android) o Safari 16.4+ | MP4 (H.264 + AAC) generado cuadro por cuadro con `mp4-muxer`. No depende del tiempo real: si el equipo es lento, simplemente tarda más. |
 | **Compatible (MediaRecorder)** | Sin WebCodecs, o cuando no hay forma de conservar el audio en el modo principal | El video se reproduce en tiempo real en un lienzo y se graba con `canvas.captureStream(30)` + la pista de audio. Normalmente WebM (en Safari puede ser MP4). |
+
+**Lectura del video** (se indica en el paso 4, «Lectura del video»):
+
+| Lectura | Cuándo se usa | Cómo funciona |
+|---|---|---|
+| **Directa (WebCodecs)** | MP4/MOV no fragmentados con H.264, HEVC, VP9 o AV1 que el navegador sepa decodificar con `VideoDecoder` (Chrome, Edge, Safari 16.4+…) | Un lector ISO-BMFF propio extrae los cuadros comprimidos del archivo y `VideoDecoder` los decodifica sin reproducir el video ni esperar a la pantalla. Respeta las listas de edición y la rotación de los videos del móvil. Unas **2 veces más rápida** en las pruebas (10 s de video: 11 s frente a 22 s). |
+| **Reproduciendo el video** | WebM, MP4 fragmentados, códecs no admitidos o navegadores sin `VideoDecoder` | El video se reproduce silenciado y cada cuadro se captura con `requestVideoFrameCallback` (o en tiempo real, en el modo compatible). |
+
+Si la lectura directa falla a mitad del proceso (por ejemplo, el decodificador del móvil se queda
+sin memoria), la app repite esa fase reproduciendo el video y lo avisa al terminar. En el modo
+compatible la lectura directa solo se usa en la fase 1: la grabación con MediaRecorder es
+siempre en tiempo real.
 
 **Audio en el modo principal:**
 
@@ -327,7 +345,13 @@ así que varias apps del mismo `usuario.github.io` no se interfieren.
   o convierte el video a H.264.
 - **Videos de 5 a 10 minutos en el móvil:** pueden tardar varios minutos y calentar el
   dispositivo. Conéctalo al cargador. El análisis previo (fase 1) recorre el video una vez
-  más, pero a 640 px de ancho y sin codificar: suele llevar menos que la fase 2.
+  más, pero a 640 px de ancho y 15 veces por segundo.
+- **Tiempo de proceso:** con lectura directa (MP4/MOV), en este equipo de pruebas, alrededor de
+  lo que dura el video (1 min de video: 54 s). Reproduciendo el video (WebM), como mínimo lo
+  que dura el video (fase 2) más lo que tarde el análisis. En el móvil será más lento. Una página
+  web no puede seguir trabajando con la pantalla apagada o en otra app: el navegador la congela.
+- **Para ir más rápido, usa MP4 o MOV** en lugar de WebM: solo esos formatos admiten la
+  lectura directa.
 - En **modo compatible**, si el navegador no admite `requestVideoFrameCallback`, el análisis se
   hace en tiempo real y solo analiza los cuadros que da tiempo a procesar. Los huecos se
   interpolan.
