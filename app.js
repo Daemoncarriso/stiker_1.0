@@ -218,6 +218,56 @@ function waitEvent(target, okEvent, { errorEvent = 'error', errorCode = 'VIDEO_D
   });
 }
 
+/** Describe el error de un elemento <video> (para el detalle técnico). */
+function mediaErrorInfo(v) {
+  const err = v && v.error;
+  if (!err) return 'sin código';
+  const names = { 1: 'ABORTED', 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' };
+  return `MEDIA_ERR_${names[err.code] || err.code}${err.message ? ` (${err.message})` : ''}`;
+}
+
+/**
+ * Reabre el reproductor tras un error de decodificación y vuelve al instante t.
+ * En Android el decodificador por hardware puede fallar o ser reclamado por el sistema a mitad
+ * de la reproducción; recargar el elemento crea un decodificador nuevo.
+ */
+async function reviveVideo(v, t, signal) {
+  const src = v.currentSrc || v.src;
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+  await sleep(300);
+  v.src = src;
+  v.load();
+  await waitEvent(v, 'loadeddata', { timeout: 15000, signal });
+  if (t > 0) {
+    v.currentTime = Math.min(t, Math.max(0, (v.duration || t) - 0.05));
+    await waitEvent(v, 'seeked', { timeout: 15000, signal });
+  }
+}
+
+/** Espera a que termine una búsqueda (seek); si el reproductor falla, lo reabre y reintenta. */
+async function seekVideo(v, t, signal) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (v.error) throw codedError('VIDEO_DECODE', 'El reproductor está en error.');
+      v.pause();
+      v.currentTime = t;
+      await waitEvent(v, 'seeked', { timeout: 15000, signal });
+      return;
+    } catch (e) {
+      if (signal && signal.aborted) throw e;
+      if (attempt >= 2 || !(e && (e.code === 'VIDEO_DECODE' || e.code === 'TIMEOUT'))) {
+        if (e && e.code === 'VIDEO_DECODE') e.detail = e.detail || `búsqueda a ${t.toFixed(2)} s · ${mediaErrorInfo(v)}`;
+        throw e;
+      }
+      console.warn('[FaceOverlay] Reabriendo el video tras un fallo al buscar:', mediaErrorInfo(v));
+      await reviveVideo(v, t, signal);
+      return;
+    }
+  }
+}
+
 function isMemoryError(e) {
   const msg = String((e && e.message) || e || '');
   return (e && (e.name === 'QuotaExceededError' || e instanceof RangeError))
@@ -1636,8 +1686,7 @@ class PlaybackCapture {
               await new Promise((r) => drainWaiters.push(r));
             }
             if (finished) return;
-            v.currentTime = t;
-            await waitEvent(v, 'seeked', { timeout: 15000, signal });
+            await seekVideo(v, t, signal);
             if (finished) return;
             capture(t);
             recovered++;
@@ -1709,7 +1758,36 @@ class PlaybackCapture {
           maybeFinish();
         }, 250);
       });
-      on(v, 'error', () => fail(codedError('VIDEO_DECODE', 'Error al decodificar el video.')));
+      // Error del reproductor: se reabre el video y se sigue desde el último cuadro procesado
+      // (hasta 3 veces). Si vuelve a fallar, se informa con el detalle técnico.
+      let revives = 0;
+      on(v, 'error', () => {
+        if (finished || recovering) return;
+        const info = mediaErrorInfo(v);
+        if (revives >= 3) {
+          const err = codedError('VIDEO_DECODE', 'Error al decodificar el video.');
+          err.detail = `${info} en ${Math.max(0, lastM).toFixed(2)} s, tras ${revives} reintentos`;
+          fail(err);
+          return;
+        }
+        revives++;
+        console.warn(`[FaceOverlay] Error del reproductor (${info}) en ${lastM.toFixed(2)} s: reabriendo (intento ${revives}).`);
+        recovering = true;
+        reviveVideo(v, Math.max(0, lastM), signal).then(() => {
+          recovering = false;
+          lastPF = -1;
+          lastDropped = droppedFrames();
+          lastMove = performance.now();
+          if (finished) return;
+          v.requestVideoFrameCallback(onFrame);
+          bpPaused = true;
+          resumeIfPossible();
+        }, (e) => {
+          recovering = false;
+          if (e && e.code === 'VIDEO_DECODE') e.detail = `${info}; no se pudo reabrir (${mediaErrorInfo(v)})`;
+          fail(e);
+        });
+      });
       on(document, 'visibilitychange', () => {
         if (finished || ended) return;
         if (document.hidden) {
@@ -2321,6 +2399,12 @@ function startJob() {
   }
   hideMsg(el.processMsg);
 
+  // Libera el reproductor de la vista previa del paso 2: en los móviles el número de
+  // decodificadores de video por hardware es limitado.
+  el.videoEl.pause();
+  el.videoEl.removeAttribute('src');
+  el.videoEl.load();
+
   const v = document.createElement('video');
   v.playsInline = true;
   v.setAttribute('playsinline', '');
@@ -2379,11 +2463,15 @@ async function runJob(job) {
   try {
     if (job.unlock) await job.unlock;
     if (v.readyState < 1) await waitEvent(v, 'loadedmetadata', { timeout: 20000, signal });
-    if (v.currentTime > 0) {
-      v.pause();
-      v.currentTime = 0;
-      await waitEvent(v, 'seeked', { timeout: 10000, signal });
+    if (v.readyState < 2) {
+      try {
+        await waitEvent(v, 'loadeddata', { timeout: 10000, signal });
+      } catch (e) {
+        if (signal.aborted || (e && e.code !== 'VIDEO_DECODE')) throw e;
+        await reviveVideo(v, 0, signal);
+      }
     }
+    if (v.currentTime > 0) await seekVideo(v, 0, signal);
     if (!v.videoWidth) throw codedError('VIDEO_DECODE', 'Sin pista de video.');
     drawPlaceholder();
 
@@ -2404,9 +2492,7 @@ async function runJob(job) {
     job.compositor = new Compositor(state.face, job.motion, fitRect(vw, vh), vw, vh);
 
     // Fase 2: generación del video con esos keyframes
-    v.pause();
-    v.currentTime = 0;
-    await waitEvent(v, 'seeked', { timeout: 10000, signal });
+    await seekVideo(v, 0, signal);
     job.phase = {
       offset: 0.5,
       span: 0.5,
@@ -2420,7 +2506,16 @@ async function runJob(job) {
       showMsg(el.processMsg, 'info', 'Procesamiento cancelado. Puedes volver a intentarlo cuando quieras.');
     } else {
       console.error(e);
-      showMsg(el.processMsg, 'error', friendlyError(e));
+      let text = friendlyError(e);
+      if (e && (e.code === 'VIDEO_DECODE' || e.code === 'VIDEO_STALL' || e.code === 'TIMEOUT')) {
+        const phase = job.phase ? job.phase.label.replace(/:.*/, '') : 'preparación';
+        const detail = e.detail || mediaErrorInfo(v);
+        text += ` Detalle técnico: ${phase} · ${detail} · ${state.video.width}×${state.video.height}.`;
+        if (e.code === 'VIDEO_DECODE') {
+          text += ' Si el video se ve bien en el paso 2, cierra otras apps y pestañas y vuelve a intentarlo.';
+        }
+      }
+      showMsg(el.processMsg, 'error', text);
     }
   } finally {
     cleanupJob(job);
@@ -2439,6 +2534,11 @@ function cleanupJob(job) {
     v.load();
   } catch { /* nada */ }
   v.remove();
+  // Devuelve el video a la vista previa del paso 2 (sin cargarlo hasta que se vea).
+  if (state.video && state.video.url) {
+    el.videoEl.preload = 'metadata';
+    el.videoEl.src = state.video.url;
+  }
   wake.release();
   state.job = null;
   setRunningUi(false);
