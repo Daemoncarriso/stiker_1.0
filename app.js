@@ -1,7 +1,8 @@
 /**
  * FaceOverlay — app.js
  *
- * Flujo de la interfaz (5 pasos), preparación del rostro, composición cuadro a cuadro,
+ * Flujo de la interfaz (5 pasos), preparación de la imagen, análisis del movimiento de la
+ * cara (fase 1), composición cuadro a cuadro con los keyframes del análisis (fase 2),
  * codificación con WebCodecs + mp4-muxer y modo alternativo con MediaRecorder.
  *
  * Privacidad: todo ocurre en este dispositivo. No hay fetch a otros dominios, ni
@@ -9,9 +10,13 @@
  * URL.revokeObjectURL en cuanto dejan de usarse.
  */
 import { installNetworkGuard, createEngine } from './worker.js';
-import { buildTrack, keyframesJson, readDraft, guessSegments, injectIntoDraft } from './capcut.js';
+import { trackFromKeys, keyframesJson, readDraft, guessSegments, injectIntoDraft } from './capcut.js';
+import { analyzeMotion, LEVELS, CRITICAL_TYPES } from './analysis.js';
 
 installNetworkGuard(window);
+
+// El código cargó: se quita el aviso de «la aplicación no terminó de cargar».
+document.getElementById('boot-error')?.remove();
 
 /* =================================================================== constantes */
 
@@ -20,10 +25,7 @@ const OUT_H = 720;
 const FPS = 30;
 const MAX_DURATION_S = 10 * 60;
 const DURATION_TOLERANCE_S = 0.5;     // margen por redondeo del contenedor
-const SMOOTH_ALPHA = 0.6;             // EMA de posición, escala y rotación
-const COLOR_ALPHA = 0.25;             // EMA del ajuste de color (más lento para evitar parpadeo)
 const COLOR_STRENGTH = 0.9;           // 1 = igualar el color medio por completo
-const HOLD_FRAMES = 10;               // cuadros sin cara en los que se mantiene la última pose
 const MAX_OVERLAY_SIDE = 1024;        // la imagen subida se reduce a este lado máximo
 // Anclajes supuestos (ojo izq., ojo der., boca, en fracción del ancho/alto) para una imagen
 // sin cara detectable: proporciones típicas de un recorte de cara de frente.
@@ -32,7 +34,7 @@ const VIDEO_BITRATE = 5_000_000;
 const AUDIO_BITRATE = 128_000;
 const KEYFRAME_EVERY = FPS * 2;       // un cuadro clave cada 2 s
 const MAX_IN_FLIGHT = 4;              // cuadros capturados pendientes antes de pausar el video
-const REALTIME_DETECT_MAX_W = 640;
+const ANALYSIS_MAX_W = 640;           // ancho de los cuadros que se analizan
 const REALTIME_PREROLL_MS = 800;      // modo compatible: tiempo para que arranque el codificador
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
   || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
@@ -98,6 +100,14 @@ const el = {
   shareBtn: $('#share-btn'),
   againVideo: $('#again-video'),
   restart: $('#restart'),
+  processOptions: $('#process-options'),
+  // análisis
+  analysisPanel: $('#analysis-panel'),
+  analysisChart: $('#analysis-chart'),
+  analysisLegend: $('#analysis-legend'),
+  analysisInfo: $('#analysis-info'),
+  analysisList: $('#analysis-list'),
+  analysisMore: $('#analysis-more'),
   // keyframes de CapCut
   kfInfo: $('#kf-info'),
   kfScale: $('#kf-scale'),
@@ -133,12 +143,6 @@ function checkAbort(signal) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-
-function wrapAngle(a) {
-  while (a > Math.PI) a -= 2 * Math.PI;
-  while (a < -Math.PI) a += 2 * Math.PI;
-  return a;
-}
 
 const nf1 = new Intl.NumberFormat('es', { maximumFractionDigits: 1 });
 const nf0 = new Intl.NumberFormat('es', { maximumFractionDigits: 0 });
@@ -476,8 +480,48 @@ function goTo(step, focus = true) {
 
 /* =================================================================== paso 1: rostro */
 
-const IMAGE_TYPES = /^image\/(jpeg|png|webp)$/;
-const IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
+// Se acepta cualquier imagen que el navegador sepa abrir (PNG, WebP, JPG, AVIF, GIF y, en
+// Safari, HEIC). Algunos móviles entregan el archivo sin tipo: entonces decide la extensión
+// y, al final, si el navegador consigue decodificarla.
+const IMAGE_TYPES = /^image\//;
+const IMAGE_EXT = /\.(jpe?g|jfif|png|webp|avif|gif|bmp|heic|heif)$/i;
+const DETECT_IMAGE_TIMEOUT_MS = 20000;
+
+/** Carga la imagen. decode() falla sin motivo en algunos navegadores: se recurre a onload. */
+async function loadImage(url) {
+  const img = new Image();
+  img.decoding = 'async';
+  const loaded = new Promise((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(codedError('IMAGE_FORMAT', 'No se pudo leer la imagen.'));
+  });
+  img.src = url;
+  try {
+    await img.decode();
+  } catch {
+    if (!img.complete || !img.naturalWidth) await loaded;
+  }
+  if (!img.naturalWidth || !img.naturalHeight) throw codedError('IMAGE_FORMAT', 'Imagen vacía.');
+  return img;
+}
+
+/** Detecta la cara en la imagen sin bloquear el paso: si el detector falla o tarda, null. */
+async function detectInImage(canvas) {
+  let timer = 0;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), DETECT_IMAGE_TIMEOUT_MS); });
+  const work = (async () => {
+    await detectorReady;
+    return detector.detectImage(await createImageBitmap(canvas));
+  })().catch((e) => {
+    console.warn('[FaceOverlay] No se pudo detectar la cara en la imagen:', e);
+    return null;
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function clearFace() {
   if (state.face) freeUrl(state.face.url);
@@ -494,27 +538,19 @@ async function handleFaceFile(file) {
   clearFace();
   const token = ++faceToken;
   if (!file) return;
-  if (!IMAGE_TYPES.test(file.type) && !IMAGE_EXT.test(file.name)) {
+  if (file.type && !IMAGE_TYPES.test(file.type) && !IMAGE_EXT.test(file.name)) {
     showMsg(el.faceMsg, 'error', friendlyError(codedError('IMAGE_FORMAT')));
     el.faceInput.value = '';
     return;
   }
-  showMsg(el.faceMsg, 'info', 'Analizando la imagen…');
+  showMsg(el.faceMsg, 'info', 'Leyendo la imagen…');
   const url = makeUrl(file);
   try {
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = url;
-    try {
-      await img.decode();
-    } catch (e) {
-      throw codedError('IMAGE_FORMAT', 'No se pudo leer la imagen.', e);
-    }
+    const img = await loadImage(url);
     if (token !== faceToken) { freeUrl(url); return; }
     el.faceImg.src = url;
     el.facePreview.hidden = false;
     showMsg(el.faceMsg, 'info', 'Preparando la imagen…');
-    await detectorReady;
     const face = await prepareOverlay(img, url);
     if (token !== faceToken) { freeUrl(url); return; }
     state.face = face;
@@ -583,7 +619,7 @@ async function prepareOverlay(img, url) {
   dctx.fillStyle = '#808080';
   dctx.fillRect(0, 0, dw, dh);
   dctx.drawImage(c, pad, pad);
-  const res = await detector.detectImage(await createImageBitmap(det));
+  const res = await detectInImage(det);
 
   const aligned = !!(res && res.found);
   const anchors = aligned
@@ -876,36 +912,11 @@ function enterProcessStep() {
 
 /* =================================================================== composición */
 
-/** Transformación de similitud (mínimos cuadrados) que lleva los puntos src a dst. */
-function estimateSimilarity(src, dst) {
-  const n = src.length;
-  let psx = 0; let psy = 0; let qsx = 0; let qsy = 0;
-  for (let i = 0; i < n; i++) {
-    psx += src[i][0]; psy += src[i][1];
-    qsx += dst[i][0]; qsy += dst[i][1];
-  }
-  psx /= n; psy /= n; qsx /= n; qsy /= n;
-  let a = 0; let b = 0; let norm = 0;
-  for (let i = 0; i < n; i++) {
-    const px = src[i][0] - psx; const py = src[i][1] - psy;
-    const qx = dst[i][0] - qsx; const qy = dst[i][1] - qsy;
-    a += px * qx + py * qy;
-    b += px * qy - py * qx;
-    norm += px * px + py * py;
-  }
-  const s = norm > 0 ? Math.hypot(a, b) / norm : 1;
-  return { cx: qsx, cy: qsy, s, th: Math.atan2(b, a) };
-}
-
 function fitRect(w, h) {
   const s = Math.min(OUT_W / w, OUT_H / h);
   const dw = Math.max(2, Math.round(w * s));
   const dh = Math.max(2, Math.round(h * s));
   return { x: Math.floor((OUT_W - dw) / 2), y: Math.floor((OUT_H - dh) / 2), w: dw, h: dh };
-}
-
-function anchorsToCanvas(anchors, rect) {
-  return anchors.map(([x, y]) => [rect.x + x * rect.w, rect.y + y * rect.h]);
 }
 
 function drawWatermark(ctx) {
@@ -920,9 +931,17 @@ function drawWatermark(ctx) {
   ctx.restore();
 }
 
+/**
+ * Dibuja la imagen sobre la cara usando la trayectoria del análisis (keyframes
+ * interpolados), es decir, exactamente lo que se exporta a CapCut.
+ */
 class Compositor {
-  constructor(face) {
+  constructor(face, motion, rect, videoW, videoH) {
     this.face = face;
+    this.motion = motion;
+    this.rect = rect;
+    this.kx = rect.w / videoW;
+    this.ky = rect.h / videoH;
     this.canvas = document.createElement('canvas');
     this.canvas.width = face.width;
     this.canvas.height = face.height;
@@ -931,57 +950,10 @@ class Compositor {
     this.out = this.ctx.createImageData(face.width, face.height);
     this.gain = [1, 1, 1];
     this.applied = [1, 1, 1];
-    this.pose = null;
-    this.missed = Infinity;
     this.stats = { frames: 0, drawn: 0 };
-    this.samples = [];   // pose suavizada por tiempo del video, para los keyframes
   }
 
-  /**
-   * anchors en coordenadas del lienzo de salida, o null si no se detectó cara.
-   * t: tiempo del cuadro en el video original (s).
-   */
-  update(anchors, mean, t) {
-    this.updatePose(anchors, mean);
-    if (Number.isFinite(t)) {
-      const p = this.pose;
-      this.samples.push(this.active
-        ? { t, on: true, cx: p.cx, cy: p.cy, s: p.s, th: p.th }
-        : { t, on: false });
-    }
-  }
-
-  updatePose(anchors, mean) {
-    if (anchors) {
-      const m = estimateSimilarity(this.face.anchors, anchors);
-      if (!this.pose || this.missed > HOLD_FRAMES) {
-        this.pose = m;
-      } else {
-        const p = this.pose;
-        p.cx += SMOOTH_ALPHA * (m.cx - p.cx);
-        p.cy += SMOOTH_ALPHA * (m.cy - p.cy);
-        p.s += SMOOTH_ALPHA * (m.s - p.s);
-        p.th += SMOOTH_ALPHA * wrapAngle(m.th - p.th);
-      }
-      this.missed = 0;
-      // El color solo se ajusta si la imagen es una foto de cara; un dibujo o máscara se deja igual.
-      if (this.face.aligned && mean && this.face.mean) {
-        for (let c = 0; c < 3; c++) {
-          const raw = clamp(mean[c] / Math.max(8, this.face.mean[c]), 0.55, 1.8);
-          const target = 1 + COLOR_STRENGTH * (raw - 1);
-          this.gain[c] += COLOR_ALPHA * (target - this.gain[c]);
-        }
-      }
-    } else {
-      this.missed++;
-    }
-  }
-
-  get active() {
-    return !!this.pose && this.missed <= HOLD_FRAMES;
-  }
-
-  /** Aplica la ganancia de color por canal al recorte (solo si cambió). */
+  /** Aplica la ganancia de color por canal a la imagen (solo si cambió). */
   recolor() {
     const g = this.gain;
     const a = this.applied;
@@ -1005,16 +977,31 @@ class Compositor {
     this.applied = [g[0], g[1], g[2]];
   }
 
-  draw(ctx) {
+  /** Dibuja la imagen para el instante t (segundos del video original). */
+  drawAt(ctx, t) {
     this.stats.frames++;
-    if (!this.active) return false;
-    this.recolor();
-    const { cx, cy, s, th } = this.pose;
-    const [px, py] = this.face.centroid;
-    const c = Math.cos(th) * s;
-    const n = Math.sin(th) * s;
+    const p = this.motion ? this.motion.evaluate(t) : null;
+    if (!p || !p.on) return false;
+    // El color solo se ajusta si la imagen es una foto de cara; un dibujo o máscara se deja igual.
+    if (this.face.aligned && this.face.mean) {
+      const mean = this.motion.colorAt(t);
+      if (mean) {
+        for (let c = 0; c < 3; c++) {
+          const raw = clamp(mean[c] / Math.max(8, this.face.mean[c]), 0.55, 1.8);
+          this.gain[c] = 1 + COLOR_STRENGTH * (raw - 1);
+        }
+      }
+      this.recolor();
+    }
+    const X = this.rect.x + p.X * this.kx;
+    const Y = this.rect.y + p.Y * this.ky;
+    const s = p.s * this.kx;
+    const c = Math.cos(p.th) * s;
+    const n = Math.sin(p.th) * s;
+    const hw = this.face.width / 2;
+    const hh = this.face.height / 2;
     ctx.save();
-    ctx.setTransform(c, n, -n, c, cx - (c * px - n * py), cy - (n * px + c * py));
+    ctx.setTransform(c, n, -n, c, X - (c * hw - n * hh), Y - (n * hw + c * hh));
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(this.canvas, 0, 0);
@@ -1023,7 +1010,6 @@ class Compositor {
     return true;
   }
 }
-
 /* =================================================================== salida en memoria */
 
 /**
@@ -1518,11 +1504,16 @@ class PlaybackCapture {
   run() {
     const v = this.video;
     const { width, height, totalOut, signal, tsBase, onProcessed } = this.opts;
+    // detect: detectar la cara en cada cuadro (fase de análisis).
+    // keepBitmap: entregar el cuadro para dibujarlo (fase de generación).
+    const detect = this.opts.detect !== false;
+    const keepBitmap = this.opts.keepBitmap !== false;
     const cap = makeCaptureCanvas(width, height);
     // Con el detector en el hilo principal, cada detección bloquea la página mientras el video
     // sigue avanzando y se perderían cuadros: se pausa tras cada cuadro capturado.
-    const maxInFlight = detector.worker ? MAX_IN_FLIGHT : 1;
-    const resumeAt = detector.worker ? 1 : 0;
+    const mainThread = detect && !detector.worker;
+    const maxInFlight = mainThread ? 1 : MAX_IN_FLIGHT;
+    const resumeAt = mainThread ? 0 : 1;
 
     return new Promise((resolve, reject) => {
       const queue = [];
@@ -1612,8 +1603,13 @@ class PlaybackCapture {
       const capture = (m) => {
         cap.ctx.drawImage(v, 0, 0, width, height);
         const bitmapP = cap.take();
-        const resultP = this.chain.then(() => bitmapP).then((bmp) => detector.detectVideo(bmp, tsBase + m * 1000, true));
-        this.chain = resultP.catch(() => {});
+        let resultP;
+        if (detect) {
+          resultP = this.chain.then(() => bitmapP).then((bmp) => detector.detectVideo(bmp, tsBase + m * 1000, keepBitmap));
+          this.chain = resultP.catch(() => {});
+        } else {
+          resultP = bitmapP.then((bmp) => ({ result: null, bitmap: bmp, error: null }));
+        }
         queue.push({ m, resultP });
         captured++;
         pump();
@@ -1824,12 +1820,11 @@ async function runWebCodecsJob(job) {
     }
   };
 
-  const composite = (bitmap, det, m) => {
+  const composite = (bitmap, m) => {
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, OUT_W, OUT_H);
     ctx.drawImage(bitmap, rect.x, rect.y, rect.w, rect.h);
-    comp.update(det && det.found ? anchorsToCanvas(det.anchors, rect) : null, det && det.mean, m);
-    comp.draw(ctx);
+    comp.drawAt(ctx, m);
     if (job.opts.watermark) drawWatermark(ctx);
   };
 
@@ -1839,16 +1834,16 @@ async function runWebCodecsJob(job) {
     totalOut,
     signal,
     tsBase: job.tsBase,
-    onProcessed: async (m, bitmap, det) => {
+    detect: false,
+    onProcessed: async (m, bitmap) => {
       if (!bitmap) return;
       if (hasComposite) await emitUntil(m);
-      try { composite(bitmap, det, m); } finally { bitmap.close(); }
+      try { composite(bitmap, m); } finally { bitmap.close(); }
       hasComposite = true;
       await emitUntil(m); // primer cuadro: rellena los cuadros de salida anteriores
     },
   });
 
-  setDetail('Procesando cuadros…');
   await capture.run();
   if (!hasComposite) throw codedError('NO_FRAMES', 'Sin cuadros.');
   await emitUntil(Infinity);
@@ -1875,36 +1870,15 @@ async function runRealtimeJob(job) {
   const ctx = outCtx;
   const comp = job.compositor;
 
-  // Detección asíncrona sobre una copia reducida del cuadro
-  const dw = Math.min(REALTIME_DETECT_MAX_W, rect.w);
-  const dh = Math.max(2, Math.round((rect.h * dw) / rect.w));
-  const det = makeCaptureCanvas(dw, dh);
-  let busy = false;
-
+  // La pose ya está calculada (análisis previo): solo se pinta, sin detectar durante la grabación.
   const paint = () => {
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, OUT_W, OUT_H);
     ctx.drawImage(v, rect.x, rect.y, rect.w, rect.h);
-    comp.draw(ctx);
+    comp.drawAt(ctx, v.currentTime);
     if (job.opts.watermark) drawWatermark(ctx);
   };
-
-  // Calentamiento: la primera detección en modo VIDEO inicializa el grafo de MediaPipe y puede
-  // tardar segundos. Se hace con el primer cuadro ANTES de reproducir; si no, el rostro faltaría
-  // al principio y aparecería desplazado (aplicado a un cuadro que ya pasó). Va antes de crear
-  // el stream del lienzo para que la grabación no empiece con un cuadro viejo.
-  setDetail('Preparando la detección…');
-  try {
-    det.ctx.drawImage(v, 0, 0, dw, dh);
-    const t0 = v.currentTime;
-    const { result } = await detector.detectVideo(await det.take(), job.tsBase + t0 * 1000, false);
-    comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean, t0);
-  } catch (e) {
-    console.warn('[FaceOverlay] Detección inicial fallida:', e);
-  }
-  if (signal.aborted) throw codedError('CANCELLED', 'Cancelado por el usuario.');
   paint(); // el lienzo ya muestra el primer cuadro cuando se crea el stream
-
   const stream = el.outCanvas.captureStream(FPS);
   job.cleanup.push(() => stream.getTracks().forEach((t) => t.stop()));
   if (job.audioDest) {
@@ -1927,34 +1901,11 @@ async function runRealtimeJob(job) {
   });
   job.cleanup.push(() => { if (recorder.state !== 'inactive') recorder.stop(); });
 
-  // En el hilo principal la detección bloquea la página: se limita su frecuencia para que la
-  // grabación no pierda cuadros. En un Web Worker se detecta en cada cuadro libre.
-  const minGapMs = detector.worker ? 0 : 120;
-  let lastDetect = -Infinity;
-  const detect = () => {
-    if (busy) return;
-    const now = performance.now();
-    if (now - lastDetect < minGapMs) return;
-    lastDetect = now;
-    busy = true;
-    det.ctx.drawImage(v, 0, 0, dw, dh);
-    const tSec = v.currentTime;
-    const tMs = job.tsBase + tSec * 1000;
-    det.take()
-      .then((bmp) => detector.detectVideo(bmp, tMs, false))
-      .then(({ result }) => {
-        comp.update(result && result.found ? anchorsToCanvas(result.anchors, rect) : null, result && result.mean, tSec);
-      })
-      .catch((e) => console.warn('[FaceOverlay] Detección fallida:', e))
-      .finally(() => { busy = false; });
-  };
-
   const total = Math.max(1, Math.round(state.video.duration * FPS));
   let running = true;
   const loop = () => {
     if (!running || job.done) return;
     paint();
-    detect();
     job.progress(Math.min(total, Math.round(v.currentTime * FPS)), total);
     schedule();
   };
@@ -2007,6 +1958,280 @@ async function runRealtimeJob(job) {
   };
 }
 
+/* =================================================================== fase 1: análisis */
+
+/** Vista previa del análisis: el cuadro con los puntos de la cara que se van detectando. */
+function drawAnalysisPreview(v, rect, det) {
+  const ctx = outCtx;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, OUT_W, OUT_H);
+  try { ctx.drawImage(v, rect.x, rect.y, rect.w, rect.h); } catch { /* cuadro no disponible */ }
+  if (!det || !det.found) return;
+  const pts = det.anchors.map(([x, y]) => [rect.x + x * rect.w, rect.y + y * rect.h]);
+  ctx.save();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)';
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => { if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); });
+  ctx.closePath();
+  ctx.stroke();
+  for (const [x, y] of pts) {
+    ctx.beginPath();
+    ctx.arc(x, y, 7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/**
+ * Recorre el video y detecta la cara en cada cuadro (sin generar nada todavía).
+ * Devuelve [{ t, anchors (px del video) | null, mean }].
+ */
+async function runAnalysis(job) {
+  const { video: v, signal } = job;
+  const vw = v.videoWidth;
+  const vh = v.videoHeight;
+  const dw = Math.min(ANALYSIS_MAX_W, vw);
+  const dh = Math.max(2, Math.round((vh * dw) / vw));
+  const rect = fitRect(vw, vh);
+  const totalOut = Math.max(1, Math.ceil(state.video.duration * FPS - 1e-3));
+  const samples = [];
+  let lastPreview = 0;
+  const record = (m, det) => {
+    const ok = det && det.found;
+    samples.push({ t: m, anchors: ok ? det.anchors.map(([x, y]) => [x * vw, y * vh]) : null, mean: ok ? det.mean : null });
+    const now = performance.now();
+    if (now - lastPreview > 66) { lastPreview = now; drawAnalysisPreview(v, rect, det); }
+  };
+
+  if (caps.rvfc) {
+    const capture = new PlaybackCapture(v, {
+      width: dw,
+      height: dh,
+      totalOut,
+      signal,
+      tsBase: job.tsBase,
+      detect: true,
+      keepBitmap: false,
+      onProcessed: (m, _bitmap, det) => {
+        record(m, det);
+        job.progress(Math.min(totalOut, Math.round(m * FPS) + 1), totalOut);
+      },
+    });
+    await capture.run();
+    return samples;
+  }
+
+  // Sin requestVideoFrameCallback: se reproduce en tiempo real y se analiza cada cuadro libre.
+  const cap = makeCaptureCanvas(dw, dh);
+  await new Promise((resolve, reject) => {
+    let busy = false;
+    let done = false;
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      v.pause();
+      if (err) reject(err); else resolve();
+    };
+    const tick = () => {
+      if (done) return;
+      if (signal.aborted) { finish(signal.reason || abortError()); return; }
+      if (!busy && !v.paused && !v.ended) {
+        busy = true;
+        const m = v.currentTime;
+        cap.ctx.drawImage(v, 0, 0, dw, dh);
+        cap.take()
+          .then((bmp) => detector.detectVideo(bmp, job.tsBase + m * 1000, false))
+          .then(({ result }) => record(m, result))
+          .catch((e) => console.warn('[FaceOverlay] Detección fallida:', e))
+          .finally(() => { busy = false; });
+      }
+      job.progress(Math.min(totalOut, Math.round(v.currentTime * FPS)), totalOut);
+      requestAnimationFrame(tick);
+    };
+    v.addEventListener('ended', () => setTimeout(() => finish(), 400), { once: true });
+    v.addEventListener('error', () => finish(codedError('VIDEO_DECODE', 'Error al decodificar el video.')), { once: true });
+    v.play().then(() => requestAnimationFrame(tick), finish);
+  });
+  return samples;
+}
+
+function selectedLevel() {
+  const r = document.querySelector('input[name="track-level"]:checked');
+  return r && LEVELS[r.value] ? r.value : 'balanced';
+}
+
+/* =================================================================== informe del análisis */
+
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+
+/** Gráfica: intensidad del movimiento, tramos sin cara, puntos críticos y keyframes. */
+function drawAnalysisChart(canvas, motion) {
+  const { chart, critical, keyTimes } = motion.report;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = Math.max(300, Math.round(canvas.clientWidth || 640));
+  const H = 200;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const text = cssVar('--text', '#0f172a');
+  const muted = cssVar('--text-muted', '#475569');
+  const border = cssVar('--border', '#cbd5e1');
+  const primary = cssVar('--primary', '#0e7490');
+  const n = chart.t.length;
+  const t0 = chart.t[0];
+  const t1 = Math.max(t0 + 1e-3, chart.t[n - 1]);
+  const padL = 8; const padR = 8;
+  const critY = 14; const plotTop = 30; const plotBot = 150; const keyY0 = 158; const keyY1 = 172;
+  const x = (tt) => padL + ((tt - t0) / (t1 - t0)) * (W - padL - padR);
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = '11px system-ui, sans-serif';
+
+  // Tramos sin cara
+  ctx.fillStyle = 'rgba(239, 68, 68, 0.12)';
+  for (let i = 0; i < n;) {
+    if (chart.on[i]) { i++; continue; }
+    let j = i;
+    while (j + 1 < n && !chart.on[j + 1]) j++;
+    ctx.fillRect(x(chart.t[i]), plotTop, Math.max(1, x(chart.t[j]) - x(chart.t[i])), plotBot - plotTop);
+    i = j + 1;
+  }
+
+  // Intensidad del movimiento (escala hasta el percentil 98)
+  const sortedI = Float32Array.from(chart.intensity).sort();
+  const top = Math.max(0.5, sortedI[Math.floor(0.98 * (sortedI.length - 1))] || 0.5);
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL, plotBot + 0.5);
+  ctx.lineTo(W - padR, plotBot + 0.5);
+  ctx.stroke();
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const y = plotBot - Math.min(1, chart.intensity[i] / top) * (plotBot - plotTop - 4);
+    if (i) ctx.lineTo(x(chart.t[i]), y); else ctx.moveTo(x(chart.t[i]), y);
+  }
+  ctx.lineTo(x(chart.t[n - 1]), plotBot);
+  ctx.lineTo(x(chart.t[0]), plotBot);
+  ctx.closePath();
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = primary;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = primary;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const y = plotBot - Math.min(1, chart.intensity[i] / top) * (plotBot - plotTop - 4);
+    if (i) ctx.lineTo(x(chart.t[i]), y); else ctx.moveTo(x(chart.t[i]), y);
+  }
+  ctx.stroke();
+
+  // Keyframes
+  ctx.strokeStyle = text;
+  ctx.globalAlpha = 0.7;
+  ctx.lineWidth = 1;
+  for (const kt of keyTimes) {
+    const xx = Math.round(x(kt)) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(xx, keyY0);
+    ctx.lineTo(xx, keyY1);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // Puntos críticos
+  for (const c of critical) {
+    ctx.fillStyle = CRITICAL_TYPES[c.type].color;
+    ctx.beginPath();
+    ctx.arc(x(c.t), critY, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Eje de tiempo
+  ctx.fillStyle = muted;
+  ctx.textBaseline = 'top';
+  const dur = t1 - t0;
+  const stepS = [1, 2, 5, 10, 15, 30, 60, 120][[1, 2, 5, 10, 15, 30, 60, 120].findIndex((s) => dur / s <= 10)] || 120;
+  for (let s = Math.ceil(t0 / stepS) * stepS; s <= t1 + 1e-6; s += stepS) {
+    const xx = x(s);
+    ctx.textAlign = xx < 20 ? 'left' : (xx > W - 20 ? 'right' : 'center');
+    ctx.fillText(fmtClock(s), xx, keyY1 + 8);
+  }
+}
+
+function fmtClock(s) {
+  const m = Math.floor(s / 60);
+  const sec = s - m * 60;
+  return `${m}:${String(Math.floor(sec)).padStart(2, '0')}`;
+}
+
+function renderAnalysis(motion) {
+  el.analysisPanel.hidden = !motion;
+  if (!motion) return;
+  const r = motion.report;
+  fillInfo(el.analysisInfo, [
+    ['Nivel de detalle', motion.levelLabel],
+    ['Cara visible', `${Math.round(r.coverage * 100)} % del video`],
+    ['Puntos críticos', r.critical.length.toLocaleString('es')],
+    ['Keyframes', `${r.keys.toLocaleString('es')} (media ${nf1.format(r.avgKeysPerSecond)}/s · máx. ${r.maxKeysPerSecond}/s en los tramos complejos)`],
+    ['Desviación máxima', `${nf1.format(r.maxErrorPx)} px respecto a la trayectoria suavizada`],
+    ['Cuadros corregidos', `${r.filled.toLocaleString('es')} interpolados · ${r.outliers.toLocaleString('es')} detecciones descartadas`],
+  ]);
+
+  // Leyenda: tipos presentes con su número
+  const counts = new Map();
+  for (const c of r.critical) counts.set(c.type, (counts.get(c.type) || 0) + 1);
+  el.analysisLegend.replaceChildren(...[...counts.entries()].map(([type, count]) => {
+    const li = document.createElement('li');
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = CRITICAL_TYPES[type].color;
+    li.append(dot, `${CRITICAL_TYPES[type].label}: ${count}`);
+    return li;
+  }));
+
+  // Lista de puntos críticos (los más marcados primero si hay muchos)
+  const MAX_LIST = 40;
+  const list = r.critical.length > MAX_LIST
+    ? [...r.critical].sort((a, b) => b.strength - a.strength).slice(0, MAX_LIST).sort((a, b) => a.t - b.t)
+    : r.critical;
+  el.analysisList.replaceChildren(...list.map((c) => {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'crit-btn';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = CRITICAL_TYPES[c.type].color;
+    const time = document.createElement('span');
+    time.className = 'crit-time';
+    time.textContent = fmtClock(c.t) + `.${String(Math.floor((c.t % 1) * 10))}`;
+    btn.append(dot, time, ` ${c.label}`);
+    btn.setAttribute('aria-label', `Ver ${c.label} en ${fmtDuration(c.t)}`);
+    btn.addEventListener('click', () => {
+      el.resultVideo.currentTime = c.t;
+      el.resultVideo.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+    li.append(btn);
+    return li;
+  }));
+  el.analysisMore.hidden = r.critical.length <= MAX_LIST;
+  el.analysisMore.textContent = `Se muestran los ${MAX_LIST} más marcados de ${r.critical.length}.`;
+
+  requestAnimationFrame(() => drawAnalysisChart(el.analysisChart, motion));
+}
+
+window.addEventListener('resize', () => {
+  if (state.result && state.result.motion && state.step === 5) drawAnalysisChart(el.analysisChart, state.result.motion);
+});
+
 /* =================================================================== orquestación */
 
 const wake = {
@@ -2045,7 +2270,8 @@ function makeProgress(job) {
     const now = performance.now();
     if (now - lastUi < 200 && done < total) return;
     lastUi = now;
-    const p = total ? Math.min(1, done / total) : 0;
+    const ph = job.phase || { offset: 0, span: 1, label: '' };
+    const p = ph.offset + ph.span * (total ? Math.min(1, done / total) : 0);
     const pct = Math.floor(p * 100);
     const elapsed = (now - job.t0) / 1000;
     if (p > 0.01 && elapsed > 2) {
@@ -2055,7 +2281,7 @@ function makeProgress(job) {
     el.progress.value = p * 100;
     el.progressPct.textContent = `${pct} %`;
     const etaText = eta == null ? 'calculando el tiempo restante…' : `quedan aprox. ${fmtDuration(eta)}`;
-    el.progressDetail.textContent = `Cuadro ${done.toLocaleString('es')} de ${total.toLocaleString('es')} · ${etaText}`;
+    el.progressDetail.textContent = `${ph.label ? `${ph.label} · ` : ''}cuadro ${done.toLocaleString('es')} de ${total.toLocaleString('es')} · ${etaText}`;
     const decile = Math.floor(pct / 10);
     if (decile !== lastAnnounced) {
       lastAnnounced = decile;
@@ -2066,6 +2292,7 @@ function makeProgress(job) {
 
 function setRunningUi(on) {
   el.processIdle.hidden = on;
+  el.processOptions.hidden = on;
   el.processRunning.hidden = !on;
   if (on) {
     el.progress.value = 0;
@@ -2106,7 +2333,7 @@ function startJob() {
   const job = {
     plan,
     video: v,
-    opts: { watermark: el.optWatermark.checked },
+    opts: { watermark: el.optWatermark.checked, level: selectedLevel() },
     controller: new AbortController(),
     cleanup: [],
     notes: [...plan.notes],
@@ -2158,10 +2385,33 @@ async function runJob(job) {
       await waitEvent(v, 'seeked', { timeout: 10000, signal });
     }
     if (!v.videoWidth) throw codedError('VIDEO_DECODE', 'Sin pista de video.');
+    drawPlaceholder();
+
+    // Fase 1: análisis del movimiento de la cara → keyframes
+    job.phase = { offset: 0, span: 0.5, label: 'Fase 1 de 2: analizando el movimiento' };
     await detector.resetVideo();
     job.tsBase = 0;
-    job.compositor = new Compositor(state.face);
-    drawPlaceholder();
+    const samples = await runAnalysis(job);
+    setDetail('Calculando los keyframes…');
+    await sleep(0);
+    job.motion = analyzeMotion(samples, { face: state.face, level: job.opts.level });
+    if (job.motion) {
+      const r = job.motion.report;
+      console.info(`[FaceOverlay] Análisis: ${r.frames} cuadros, ${r.critical.length} puntos críticos, ${r.keys} keyframes (error máx. ${r.maxErrorPx.toFixed(2)} px).`);
+    }
+    const vw = v.videoWidth;
+    const vh = v.videoHeight;
+    job.compositor = new Compositor(state.face, job.motion, fitRect(vw, vh), vw, vh);
+
+    // Fase 2: generación del video con esos keyframes
+    v.pause();
+    v.currentTime = 0;
+    await waitEvent(v, 'seeked', { timeout: 10000, signal });
+    job.phase = {
+      offset: 0.5,
+      span: 0.5,
+      label: job.plan.mode === 'webcodecs' ? 'Fase 2 de 2: generando el video' : 'Fase 2 de 2: grabando en tiempo real',
+    };
 
     const res = job.plan.mode === 'webcodecs' ? await runWebCodecsJob(job) : await runRealtimeJob(job);
     finishJob(job, res);
@@ -2229,21 +2479,15 @@ function finishJob(job, res) {
   } catch { canShare = false; }
   el.shareBtn.hidden = !canShare;
 
-  // Rastreo para los keyframes de CapCut
+  // Keyframes del análisis, para CapCut
   const vw = job.video.videoWidth || state.video.width;
   const vh = job.video.videoHeight || state.video.height;
-  try {
-    state.result.track = buildTrack(job.compositor.samples, {
-      rect: fitRect(vw, vh),
-      face: state.face,
-      videoW: vw,
-      videoH: vh,
-    });
-  } catch (e) {
-    console.error('[FaceOverlay] No se pudo preparar el rastreo:', e);
-    state.result.track = null;
-  }
+  state.result.motion = job.motion;
+  state.result.track = job.motion
+    ? trackFromKeys(job.motion.keys, { face: state.face, videoW: vw, videoH: vh, coverage: job.motion.report.coverage })
+    : null;
   state.result.stamp = fileStamp();
+  renderAnalysis(job.motion);
   refreshKeyframes();
 
   goTo(5);
@@ -2290,9 +2534,8 @@ function refreshKeyframes() {
   el.kfDownload.download = name;
   el.kfDownload.removeAttribute('aria-disabled');
   fillInfo(el.kfInfo, [
-    ['Cuadros rastreados', track.frames.length.toLocaleString('es')],
-    ['Cara visible', `${Math.round(track.coverage * 100)} % del video`],
-    ['Keyframes', `${out.count.toLocaleString('es')} (simplificados)`],
+    ['Instantes clave', `${track.frames.length.toLocaleString('es')} (los mismos del análisis)`],
+    ['Keyframes en total', `${out.count.toLocaleString('es')} (posición X/Y, escala X/Y, rotación y opacidad)`],
     ['Imagen', `${track.image.width}×${track.image.height}`],
   ]);
 }
@@ -2372,6 +2615,7 @@ function applyDraft() {
 function clearResult() {
   clearKeyframeLink();
   clearDraft();
+  el.analysisPanel.hidden = true;
   if (!state.result) return;
   freeUrl(state.result.url);
   state.result = null;

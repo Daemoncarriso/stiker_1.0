@@ -78,57 +78,55 @@ function simplify(points, tol) {
   return points.filter((_, i) => keep[i]);
 }
 
-/* ------------------------------------------------------------------ rastreo → espacio del video */
+/* ------------------------------------------------------------------ keyframes del análisis → pista */
 
 /**
- * Pasa las poses del compositor (lienzo de salida) a píxeles del video original.
- * Cada cuadro: centro de la imagen (x, y), k = píxeles de video por píxel original de la
- * imagen, rot = giro en radianes (sentido horario, Y hacia abajo) y on = cara visible.
+ * Convierte los keyframes del análisis (analysis.js: centro X, Y en px del video, s = px de
+ * video por px de trabajo de la imagen, th en radianes) en la pista que usa este módulo:
+ * x, y = centro de la imagen; k = px de video por px ORIGINAL de la imagen; rot; on.
  */
-export function buildTrack(samples, { rect, face, videoW, videoH }) {
-  const sorted = samples.filter((s) => Number.isFinite(s.t)).sort((a, b) => a.t - b.t);
-  const uniq = [];
-  for (const s of sorted) {
-    if (uniq.length && Math.abs(uniq[uniq.length - 1].t - s.t) < 1e-4) uniq[uniq.length - 1] = s;
-    else uniq.push(s);
-  }
-  const sx = videoW / rect.w;
-  const sy = videoH / rect.h;
-  const u = face.width / 2 - face.centroid[0];
-  const v = face.height / 2 - face.centroid[1];
-  const frames = uniq.map((s) => {
-    if (!s.on) return { t: s.t, on: false };
-    const c = Math.cos(s.th) * s.s;
-    const n = Math.sin(s.th) * s.s;
-    const X = c * u - n * v + s.cx;
-    const Y = n * u + c * v + s.cy;
-    return {
-      t: s.t,
-      on: true,
-      x: (X - rect.x) * sx,
-      y: (Y - rect.y) * sy,
-      k: s.s * face.scale * sx,
-      rot: s.th,
-    };
-  });
-  const firstOn = frames.find((f) => f.on);
-  if (!firstOn) return null;
-  // Sin cara: se mantiene la última pose (oculta con opacidad 0) para que no salte.
-  let last = firstOn;
-  for (const f of frames) {
-    if (f.on) last = f;
-    else Object.assign(f, { x: last.x, y: last.y, k: last.k, rot: last.rot });
-  }
-  const visible = frames.filter((f) => f.on).length;
+export function trackFromKeys(keys, { face, videoW, videoH, coverage = 1 }) {
+  if (!keys || !keys.length) return null;
   return {
-    frames,
-    coverage: visible / frames.length,
+    frames: keys.map((k) => ({ t: k.t, on: !!k.on, x: k.X, y: k.Y, k: k.s * face.scale, rot: k.th })),
+    coverage,
+    presimplified: true,
     image: { width: face.naturalWidth, height: face.naturalHeight },
     video: { width: videoW, height: videoH },
   };
 }
 
 /* ------------------------------------------------------------------ keyframes */
+
+const lerpFrame = (A, B, f) => ({
+  t: A.t + (B.t - A.t) * f,
+  on: A.on,
+  x: A.x + (B.x - A.x) * f,
+  y: A.y + (B.y - A.y) * f,
+  k: A.k + (B.k - A.k) * f,
+  rot: A.rot + (B.rot - A.rot) * f,
+});
+
+/**
+ * Recorta la pista al segmento [0, durUs] interpolando en los bordes, para que el clip
+ * empiece y termine en la pose correcta aunque caiga entre dos keyframes.
+ */
+function clipFrames(frames, timeUs, durUs) {
+  const list = frames.map((f) => ({ us: timeUs(f.t), f })).filter((p) => Number.isFinite(p.us));
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i];
+    const prev = list[i - 1];
+    if (prev && prev.us < 0 && p.us > 0) {
+      out.push({ us: 0, f: lerpFrame(prev.f, p.f, (0 - prev.us) / (p.us - prev.us)) });
+    }
+    if (prev && prev.us < durUs && p.us > durUs && Number.isFinite(durUs)) {
+      out.push({ us: durUs, f: lerpFrame(prev.f, p.f, (durUs - prev.us) / (p.us - prev.us)) });
+    }
+    if (p.us >= 0 && p.us <= durUs) out.push(p);
+  }
+  return out.sort((p, q) => p.us - q.us);
+}
 
 /**
  * mapping: { canvasW, canvasH, toCanvas(x, y) → [X, Y], pxScale (px de lienzo por px de video),
@@ -140,9 +138,9 @@ export function buildKeyframes(track, mapping, { calib = 1, flipRot = false } = 
   const { canvasW: W, canvasH: H } = mapping;
   const series = { x: [], y: [], s: [], rot: [], alpha: [] };
   let lastUs = -1;
-  for (const f of track.frames) {
-    const us = Math.round(mapping.timeUs(f.t));
-    if (!(us >= 0) || us > mapping.durUs || us <= lastUs) continue;
+  for (const { us: rawUs, f } of clipFrames(track.frames, mapping.timeUs, mapping.durUs)) {
+    const us = Math.round(rawUs);
+    if (us <= lastUs) continue;
     lastUs = us;
     const [X, Y] = mapping.toCanvas(f.x, f.y);
     series.x.push([us, (X - W / 2) / (W / 2)]);
@@ -150,11 +148,13 @@ export function buildKeyframes(track, mapping, { calib = 1, flipRot = false } = 
     series.s.push([us, ((f.k * mapping.pxScale) / mapping.imgFit) * calib]);
     series.rot.push([us, (f.rot * 180) / Math.PI * (flipRot ? -1 : 1)]);
     series.alpha.push([us, f.on ? 1 : 0]);
-  }
-  if (!series.x.length) return null;
+  }  if (!series.x.length) return null;
 
+  // Si la pista ya viene del análisis (keyframes elegidos por puntos críticos y error),
+  // solo se quitan los puntos redundantes de cada propiedad (casi alineados).
+  const f = track.presimplified ? 0.05 : 1;
   const meanScale = series.s.reduce((a, p) => a + p[1], 0) / series.s.length;
-  const scale = simplify(series.s, Math.max(1e-4, meanScale * TOL_SCALE_REL));
+  const scale = simplify(series.s, Math.max(1e-6, meanScale * TOL_SCALE_REL * f));
   // Opacidad: solo los cambios (dos keyframes por transición para que el corte sea seco)
   const a = series.alpha;
   const alpha = [a[0]];
@@ -167,11 +167,11 @@ export function buildKeyframes(track, mapping, { calib = 1, flipRot = false } = 
   if (alpha[alpha.length - 1] !== a[a.length - 1]) alpha.push(a[a.length - 1]);
 
   const out = {
-    [PROPS.x]: simplify(series.x, TOL_POS),
-    [PROPS.y]: simplify(series.y, TOL_POS),
+    [PROPS.x]: simplify(series.x, TOL_POS * f),
+    [PROPS.y]: simplify(series.y, TOL_POS * f),
     [PROPS.sx]: scale,
     [PROPS.sy]: scale,
-    [PROPS.rot]: simplify(series.rot, TOL_ROT),
+    [PROPS.rot]: simplify(series.rot, TOL_ROT * f),
     [PROPS.alpha]: alpha,
   };
   const initial = {

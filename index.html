@@ -48,13 +48,19 @@
   <main id="main">
     <p id="engine-status" class="engine-status" role="status" aria-live="polite">Preparando el detector de rostros…</p>
     <noscript><p class="msg msg-error">FaceOverlay necesita JavaScript activado.</p></noscript>
+    <!-- Se muestra solo si app.js no llega a ejecutarse (app.js lo elimina al arrancar). -->
+    <div id="boot-error" class="boot-error-wrap"><div class="msg msg-error">
+      <p><strong>La aplicación no terminó de cargar</strong>, así que no podrás elegir archivos.</p>
+      <p>Si abriste <code>index.html</code> con doble clic, así no funciona: ábrela desde su dirección de GitHub Pages (https://…github.io/…) o con un servidor local.</p>
+      <p>Si ya está publicada, comprueba que subiste <strong>todos</strong> los archivos (incluidos <code>capcut.js</code> y <code>analysis.js</code>) y recarga la página.</p>
+    </div></div>
 
     <!-- PASO 1: ROSTRO -->
     <section id="step-1" class="step card" aria-labelledby="h-step-1">
       <h2 id="h-step-1" tabindex="-1">1. Sube la imagen</h2>
       <p class="hint">Sube la imagen <strong>ya recortada</strong>, mejor en <strong>PNG con fondo transparente</strong>. FaceOverlay no la recorta: la coloca tal cual sobre la cara del video. Solo rostros propios o de personas que dieron su consentimiento.</p>
 
-      <input id="face-input" class="file-input" type="file" accept="image/png,image/webp,image/jpeg">
+      <input id="face-input" class="file-input" type="file" accept="image/*">
       <label for="face-input" class="file-label">
         <span class="btn btn-primary btn-block">Elegir imagen</span>
         <span class="file-meta">PNG o WebP con transparencia (también JPG)</span>
@@ -150,6 +156,23 @@
         No cambies de pestaña, no minimices el navegador y no bloquees la pantalla hasta que termine. Si sales, el proceso se pausa.
       </div>
 
+      <fieldset id="process-options" class="options level-options">
+        <legend>Detalle del rastreo</legend>
+        <p class="hint">Antes de generar el video, FaceOverlay analiza todo el movimiento de la cara, detecta los puntos críticos (giros, cambios de dirección, acercamientos, movimientos bruscos…) y coloca más keyframes justo ahí.</p>
+        <label class="check">
+          <input type="radio" name="track-level" value="smooth">
+          <span><strong>Suave y natural</strong> — elimina el temblor al máximo; pocos keyframes.</span>
+        </label>
+        <label class="check">
+          <input type="radio" name="track-level" value="balanced" checked>
+          <span><strong>Equilibrado</strong> (recomendado) — natural y fiel a la cara.</span>
+        </label>
+        <label class="check">
+          <input type="radio" name="track-level" value="precise">
+          <span><strong>Máxima precisión</strong> — sigue cada detalle; más keyframes.</span>
+        </label>
+      </fieldset>
+
       <div id="process-idle" class="actions">
         <button id="process-back" class="btn" type="button">Atrás</button>
         <button id="process-start" class="btn btn-primary" type="button">Iniciar procesamiento</button>
@@ -164,7 +187,7 @@
         <div class="process-previews">
           <figure class="out-figure">
             <canvas id="out-canvas" width="1280" height="720" role="img" aria-label="Vista previa del resultado mientras se procesa"></canvas>
-            <figcaption>Resultado (1280×720)</figcaption>
+            <figcaption>Vista previa (fase 1: puntos detectados · fase 2: resultado 1280×720)</figcaption>
           </figure>
           <figure class="src-figure">
             <div id="source-holder" class="source-holder"></div>
@@ -191,9 +214,22 @@
         <button id="share-btn" class="btn btn-block" type="button" hidden>Compartir o guardar en el dispositivo</button>
       </div>
 
+      <section id="analysis-panel" class="kf-panel" aria-labelledby="h-analysis" hidden>
+        <h3 id="h-analysis">Análisis del movimiento</h3>
+        <p class="hint">La curva muestra cuánto se mueve la cara. Los puntos de colores son los puntos críticos y las marcas de abajo, los keyframes: se concentran donde el movimiento es complejo. Las zonas rojas son tramos sin cara (la imagen se oculta).</p>
+        <canvas id="analysis-chart" class="analysis-chart" role="img" aria-label="Gráfica del movimiento de la cara con los puntos críticos y los keyframes"></canvas>
+        <ul id="analysis-legend" class="analysis-legend"></ul>
+        <dl id="analysis-info" class="info-list"></dl>
+        <details class="analysis-details">
+          <summary>Puntos críticos (toca uno para verlo en el video)</summary>
+          <ol id="analysis-list" class="crit-list"></ol>
+          <p id="analysis-more" class="hint" hidden></p>
+        </details>
+      </section>
+
       <section class="kf-panel" aria-labelledby="h-kf">
         <h3 id="h-kf">Keyframes de rastreo para CapCut</h3>
-        <p class="hint">El seguimiento de la cara también se exporta como keyframes (posición, escala, rotación y opacidad) para animar tu imagen como superposición en CapCut.</p>
+        <p class="hint">Los mismos keyframes del análisis (posición, escala, rotación y opacidad) se exportan para animar tu imagen como superposición en CapCut: el resultado allí será igual al del video.</p>
         <dl id="kf-info" class="info-list"></dl>
 
         <label class="field" for="kf-scale">

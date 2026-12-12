@@ -9,7 +9,7 @@
  * Para publicar una versión nueva, cambia VERSION: el navegador descargará todo de nuevo
  * y la app ofrecerá el botón «Actualizar».
  */
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 // El nombre incluye la carpeta del sitio: en GitHub Pages varios proyectos comparten el mismo
 // origen (usuario.github.io) y así cada copia de la app solo gestiona su propia caché.
 const SCOPE = self.registration.scope;
@@ -24,6 +24,7 @@ const ASSETS = [
   './styles.css',
   './app.js',
   './capcut.js',
+  './analysis.js',
   './worker.js',
   './manifest.json',
   './icons/icon.svg',

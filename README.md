@@ -79,22 +79,38 @@ procesa un video. Solo aparecen peticiones al propio sitio y a direcciones `blob
    (MediaPipe Face Landmarker, modo IMAGE) para alinearla con precisión. Si no la contiene
    (máscara, dibujo, recorte muy ajustado), se suponen las proporciones típicas de una cara
    de frente: ojos al 42 % de la altura y boca al 76 %.
-2. **Video.** Detecta los puntos faciales en cada cuadro (modo VIDEO) dentro de un Web Worker
-   con OffscreenCanvas. Si el navegador no lo admite, la detección se hace en la página.
-   - Usa la cara más grande del cuadro.
-   - Calcula una transformación de similitud (traslación, escala uniforme y rotación) a
-     partir de los centros de los ojos y el punto medio de la boca.
-   - Suaviza posición, escala y giro con una media móvil exponencial (α = 0,6).
+2. **Fase 1: análisis del movimiento.** Antes de generar nada, la app recorre todo el video y
+   detecta los puntos faciales en cada cuadro (MediaPipe, modo VIDEO, en un Web Worker con
+   OffscreenCanvas o, si no se admite, en la página). La vista previa muestra los puntos
+   detectados. Con la trayectoria completa:
+   - Calcula la pose de cada cuadro (posición, escala uniforme y giro) a partir de los centros
+     de los ojos y el punto medio de la boca.
+   - Descarta las detecciones erróneas (saltos que se alejan de la mediana de sus vecinos más
+     de 6 desviaciones robustas) e interpola los huecos cortos (≤ 0,4 s).
+   - Suaviza sin retraso: filtro One Euro aplicado hacia delante y hacia atrás. Elimina el
+     temblor cuando la cara está quieta y sigue los movimientos rápidos sin quedarse atrás.
+   - Detecta los **puntos críticos**: la cara aparece o desaparece, se tapa un momento,
+     cambia de dirección, cambia de inclinación, se acerca o aleja, empieza a moverse, se
+     detiene o hace un movimiento brusco.
+   - Coloca **keyframes adaptativos**: uno en cada punto crítico y después, de forma voraz,
+     más keyframes allí donde la interpolación lineal entre ellos se aleja de la trayectoria
+     suavizada más de la tolerancia (medida en las esquinas de la imagen). Por eso se
+     concentran en los tramos complejos y escasean donde el movimiento es uniforme.
+   - El nivel de detalle se elige en el paso 4: *Suave y natural*, *Equilibrado*
+     (recomendado) o *Máxima precisión*.
+3. **Fase 2: composición.** Cada cuadro de salida se dibuja con la pose interpolada entre
+   esos keyframes, **igual que lo hará CapCut**. El video y los keyframes exportados coinciden.
    - Si la imagen es una foto de cara, iguala de forma sencilla el brillo y el tono medio de la
      piel. Los dibujos y máscaras conservan sus colores.
-   - Si en un cuadro no hay cara, mantiene la última posición hasta 10 cuadros; después deja
-     el cuadro original.
-3. **Salida.** Genera un video de 1280×720 (sin deformar; añade franjas negras si hace
-   falta) a 30 fps, conservando el audio original.
-4. **Keyframes para CapCut.** La pose suavizada de cada cuadro se convierte en keyframes y se
-   simplifica (Ramer–Douglas–Peucker) para quedarse con unos pocos cientos. Ver
+   - Donde no hay cara la imagen se oculta.
+   - La salida es un video de 1280×720 (sin deformar; añade franjas negras si hace falta) a
+     30 fps, conservando el audio original.
+4. **Informe del análisis** (paso 5). Gráfica de la intensidad del movimiento con los tramos sin
+   cara, los puntos críticos de colores y las marcas de los keyframes. Además: resumen
+   (keyframes por segundo, desviación máxima, cuadros corregidos) y lista de puntos críticos
+   (al tocar uno, el video salta a ese instante).
+5. **Keyframes para CapCut.** Son los mismos keyframes del análisis. Ver
    [Keyframes para CapCut](#keyframes-para-capcut).
-
 ### Modos de procesamiento
 
 | Modo | Cuándo se usa | Resultado |
@@ -123,7 +139,8 @@ faceoverlay/
 ├── index.html              Interfaz (5 pasos) y Content-Security-Policy
 ├── styles.css              Estilos mobile-first, modo oscuro, alto contraste
 ├── app.js                  Lógica: flujo, composición, codificación, audio, PWA
-├── capcut.js               Conversión del rastreo a keyframes e inserción en draft_content.json
+├── analysis.js             Análisis del movimiento: puntos críticos y keyframes adaptativos
+├── capcut.js               Conversión de los keyframes al formato de CapCut e inserción en draft_content.json
 ├── worker.js               Detección con MediaPipe (Web Worker) + bloqueo de red
 ├── sw.js                   Service worker (caché para uso sin conexión)
 ├── manifest.json           Manifiesto de la PWA
@@ -309,13 +326,20 @@ así que varias apps del mismo `usuario.github.io` no se interfieren.
   Windows sin la extensión HEVC), graba con *Ajustes → Cámara → Formatos → Más compatible*,
   o convierte el video a H.264.
 - **Videos de 5 a 10 minutos en el móvil:** pueden tardar varios minutos y calentar el
-  dispositivo. Conéctalo al cargador.
+  dispositivo. Conéctalo al cargador. El análisis previo (fase 1) recorre el video una vez
+  más, pero a 640 px de ancho y sin codificar: suele llevar menos que la fase 2.
+- En **modo compatible**, si el navegador no admite `requestVideoFrameCallback`, el análisis se
+  hace en tiempo real y solo analiza los cuadros que da tiempo a procesar. Los huecos se
+  interpolan.
 - Es una superposición 2D: con perfiles muy girados, oclusiones (manos, pelo) o cambios
   bruscos de luz, el resultado se nota más.
 
 ## Keyframes para CapCut
 
-En el último paso, debajo del video, está la sección **Keyframes de rastreo para CapCut**:
+En el último paso, debajo del video y del **Análisis del movimiento**, está la sección
+**Keyframes de rastreo para CapCut**. Contiene exactamente los keyframes del análisis: son pocos
+y se concentran en los puntos críticos, así que en CapCut el movimiento es igual de natural que
+en el video generado y es fácil retocarlos a mano.
 
 - **Descargar keyframes (JSON):** archivo con el bloque `common_keyframes` listo para copiar.
   Supone que el lienzo de CapCut tiene la proporción del video y que la imagen empieza a la
@@ -344,7 +368,8 @@ Formato que se escribe en el segmento de la imagen:
 | `KFTypeAlpha` | 1 con cara, 0 cuando se pierde |
 
 `time_offset` va en microsegundos desde el inicio del clip de la imagen y la curva es
-`Line`. Si el proyecto ya tiene algún keyframe, se copia su estructura para los nuevos.
+`Line`. Si el clip empieza o termina entre dos keyframes, se calcula la pose exacta en ese
+borde. Si el proyecto ya tiene algún keyframe, se copia su estructura para los nuevos.
 
 **Limitaciones:**
 

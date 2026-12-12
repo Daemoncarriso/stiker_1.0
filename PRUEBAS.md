@@ -38,7 +38,12 @@ Antes de empezar:
 | 15 | **Keyframes JSON** | Paso 5 → «Descargar keyframes (JSON)». Cambiar el ajuste de escala y la inversión del giro y volver a descargar. | Archivo `faceoverlay_keyframes_[fecha].json` con `common_keyframes` (PositionX/Y, ScaleX/Y, Rotation, Alpha). Los ajustes se reflejan en `settings` y en los valores. |
 | 16 | **Proyecto cifrado o no válido** | Elegir un archivo que no sea JSON y luego un JSON cualquiera. | «No se pudo leer el archivo como JSON… cifrado…» / «…no parece un proyecto de CapCut». |
 | 17 | **Inserción en CapCut** (copia del proyecto) | Elegir `draft_content.json`, revisar los clips propuestos, insertar, sustituir el archivo con CapCut cerrado y abrir el proyecto. | CapCut abre el proyecto. La imagen sigue la cara. Si queda grande o pequeña, ajustar la escala; si gira al revés, invertir el giro. Anotar aquí el factor de escala que funcione. |
-| 18 | **Video sin cara → keyframes** | Procesar el video sin caras. | «No se detectó la cara en el video: no hay keyframes». Los botones de keyframes quedan desactivados. |
+| 18 | **Video sin cara → keyframes** | Procesar el video sin caras. | «No se detectó la cara en el video: no hay keyframes». Los botones de keyframes quedan desactivados y no aparece el panel de análisis. |
+| 19 | **Análisis en dos fases** | Procesar el video de 10 s. | La barra indica «Fase 1 de 2: analizando el movimiento» (la vista previa muestra los puntos de los ojos y la boca) y después «Fase 2 de 2: generando el video». |
+| 20 | **Informe del análisis** | Paso 5 → «Análisis del movimiento». | Gráfica con la curva de movimiento, puntos críticos de colores y marcas de keyframes (más juntas donde la cara cambia de dirección o gira). Resumen con keyframes/s y desviación máxima. Al tocar un punto crítico de la lista, el video salta a ese instante. |
+| 21 | **Niveles de detalle** | Procesar el mismo video con *Suave y natural*, *Equilibrado* y *Máxima precisión*. | El número de keyframes crece y la desviación máxima baja en ese orden. En *Suave* la imagen no tiembla aunque la cara esté quieta. |
+| 22 | **Keyframes = video** | Aplicar los keyframes descargados sobre el video original (en CapCut, o con la imagen semitransparente). | La imagen queda en la misma posición que en el video generado, también en los cambios de dirección. |
+| 23 | **Oclusión breve** | Video en el que una mano tapa la cara menos de medio segundo. | La imagen no parpadea: el hueco se interpola. Si la tapa más tiempo, se oculta y vuelve a aparecer (puntos «Se pierde la cara» / «Aparece la cara»). |
 
 ## 2. Privacidad (obligatoria en cada navegador)
 
@@ -67,6 +72,7 @@ Repite al menos las pruebas 1, 2, 4, 5, 7, 8, 15 y P1 en cada uno:
 |---|---|---|---|---|
 | 2026-12-11 | Chromium 156 de escritorio (Windows 11, navegador integrado de desarrollo) | 1, 2, 3, 4, 5, 7, 8, 9 (MP4/WebM/MOV), 11, P1, P2 | Correcto | Versión 1.0.0. Videos de prueba de 10 s. ffprobe: H.264 1280×720 30 fps, 300 cuadros; el audio AAC copiado es idéntico al original (MD5). También se probó el modo compatible (sin WebCodecs) y el detector en el hilo principal (sin OffscreenCanvas). |
 | 2026-12-11 | Chromium 156 de escritorio (Windows 11) | 1, 2, 2b, 4, 5, 7, 11, 15, 16, 18 | Correcto | Versión 1.1.0 (sin recorte, keyframes). Los keyframes, aplicados con el modelo de lienzo de CapCut, colocan la imagen semitransparente sin desdoblar ojos ni boca. La inserción se probó con un `draft_content.json` **sintético** (lienzo 16:9, video 4:3 recortado 2 s, imagen desde 1 s). |
+| 2026-12-11 | Chromium 156 de escritorio (Windows 11) | 4, 7, 15, 18, 19, 20, 21 (Equilibrado y Máxima precisión), 22 | Correcto | Versión 1.2.0 (análisis previo). Video de prueba de 10 s con la cara oscilando: 17 puntos críticos (9 cambios de dirección, 4 de inclinación); 31 keyframes en *Equilibrado* (desviación máx. 5,9 px) y 47 en *Máxima precisión* (3 px). Modo principal: 22 s en total. Modo compatible (`?nowc`): correcto. Recorte de los keyframes al inicio y al final de un segmento: pose interpolada exacta. |
 | | CapCut escritorio (proyecto real) | 17 | **Pendiente** | Verifica la escala 1 y el sentido del giro. |
 | | Chrome Android | | Pendiente | |
 | | Safari iOS | | Pendiente | |
