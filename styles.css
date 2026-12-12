@@ -314,6 +314,28 @@ progress::-moz-progress-bar { background: var(--primary); border-radius: 999px; 
 .source-holder video { width: 100%; max-height: 160px; object-fit: contain; background: #000; border-radius: 10px; }
 .src-figure { max-width: 220px; }
 
+/* ---------- Rostro 3D ---------- */
+.back-link { color: var(--primary); font-weight: 600; display: inline-flex; align-items: center; min-height: 44px; }
+main > p:has(> .back-link) { margin: 0; }
+.tips { margin: 0 0 1rem; }
+.tips summary { cursor: pointer; font-weight: 600; min-height: 44px; display: flex; align-items: center; }
+.tips ul { margin: 0.2rem 0 0; padding-left: 1.2rem; color: var(--text-muted); }
+.run-consent { margin-top: 1rem; }
+.scan-figure { margin-top: 1rem; }
+#scan { width: 100%; height: auto; max-height: 50vh; object-fit: contain; background: #000; border-radius: 10px; }
+.viewer3d {
+  width: 100%; height: min(70vh, 460px); margin-top: 1rem; touch-action: none; cursor: grab;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+}
+.viewer3d:active { cursor: grabbing; }
+.viewer-actions > .btn[aria-pressed="true"] { border-color: var(--primary); color: var(--primary); }
+.files-hint { margin: 1rem 0 0.5rem; }
+.file-links { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.file-links .btn { min-height: 44px; }
+.module-link { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.module-link p { margin: 0; flex: 1 1 260px; color: var(--text-muted); }
+.module-link strong { color: var(--text); }
+
 /* ---------- Otros ---------- */
 .about summary { cursor: pointer; font-weight: 700; min-height: 32px; }
 .about ul { margin: 0.75rem 0 0; padding-left: 1.2rem; color: var(--text-muted); }

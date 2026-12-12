@@ -1,0 +1,174 @@
+/**
+ * FaceOverlay — pruebas-3d.js
+ * Pruebas mínimas del módulo Rostro 3D. Se ejecutan en el navegador, también en el móvil.
+ */
+import { N_LM, parseCanonicalMesh, selectFrames, similarity, median, reconstruct, buildGlb, validateGlb, buildZip } from './rostro3d-motor.js';
+
+const $ = (id) => document.getElementById(id);
+const assert = (ok, why) => { if (!ok) throw new Error(why); };
+const STATUS = ['success', 'partial', 'failed'];
+
+/** Ejecuta las pruebas en orden y muestra el resultado de cada una. */
+async function runTests(prefix, tests) {
+  const list = $(`${prefix}-list`); const box = $(`${prefix}-summary`);
+  list.replaceChildren(); box.hidden = false; box.className = 'msg'; box.textContent = 'Ejecutando…';
+  let failed = 0;
+  for (const [name, fn] of tests) {
+    const li = document.createElement('li'); li.textContent = `… ${name}`; list.append(li);
+    await new Promise((r) => setTimeout(r, 30)); // deja pintar la lista
+    try { const detail = await fn(); li.textContent = `✔ ${name}${detail ? `: ${detail}` : ''}`; } catch (e) { failed++; console.error(e); li.textContent = `✘ ${name}: ${e.message}`; }
+  }
+  box.className = `msg ${failed ? 'msg-error' : 'msg-ok'}`;
+  box.textContent = failed ? `Fallan ${failed} de ${tests.length} pruebas.` : `Las ${tests.length} pruebas pasan.`;
+  return failed;
+}
+
+async function imageSize(bytes, type) {
+  const bmp = await createImageBitmap(new Blob([bytes], { type }));
+  const size = [bmp.width, bmp.height]; bmp.close();
+  return size;
+}
+const validSide = (n) => Number.isInteger(n) && n >= 512 && n <= 4096 && (n & (n - 1)) === 0;
+
+/* =================================================================== cara artificial */
+
+/** Cara conocida: la malla promedio con la nariz 6 mm más larga y el mentón 5 mm más saliente. */
+function knownFace(canonical) {
+  const X = Float64Array.from(canonical.positions);
+  for (let i = 0; i < N_LM; i++) {
+    const x = X[i * 3]; const y = X[i * 3 + 1];
+    X[i * 3 + 2] += 0.6 * Math.exp(-((x / 1.5) ** 2) - (((y + 1) / 1.8) ** 2)) + 0.5 * Math.exp(-((x / 2.2) ** 2) - (((y + 8.5) / 2) ** 2));
+  }
+  return X;
+}
+
+/** Cámara virtual: proyecta los puntos y pinta la cara con manchas suaves de tono de piel. */
+function syntheticView(X, canonical, yawDeg, pitchDeg, W = 720, H = 960) {
+  const a = yawDeg * Math.PI / 180; const b = pitchDeg * Math.PI / 180;
+  const f = 1.2 * H; const lm = new Float32Array(478 * 3); const Z = new Float64Array(N_LM);
+  for (let i = 0; i < N_LM; i++) {
+    const [x, y, z] = [X[i * 3], X[i * 3 + 1], X[i * 3 + 2]];
+    const x1 = Math.cos(a) * x + Math.sin(a) * z; const z1 = -Math.sin(a) * x + Math.cos(a) * z;
+    const y2 = Math.cos(b) * y - Math.sin(b) * z1; const z2 = Math.sin(b) * y + Math.cos(b) * z1;
+    Z[i] = 45 - z2; // la cámara mira hacia −Z
+    lm[i * 3] = (f * x1 / Z[i] + W / 2) / W; lm[i * 3 + 1] = (-f * y2 / Z[i] + H / 2) / H; lm[i * 3 + 2] = (Z[i] - 45) * f / 45 / W;
+  }
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#3f5f6f'; ctx.fillRect(0, 0, W, H);
+  const F = canonical.faces; const P = (i) => [lm[i * 3] * W, lm[i * 3 + 1] * H];
+  const order = Array.from({ length: F.length / 3 }, (_, t) => t).sort((p, q) => Z[F[q * 3]] + Z[F[q * 3 + 1]] + Z[F[q * 3 + 2]] - Z[F[p * 3]] - Z[F[p * 3 + 1]] - Z[F[p * 3 + 2]]);
+  for (const t of order) {
+    const tone = ((t * 7919) % 37) - 18;
+    ctx.fillStyle = ctx.strokeStyle = `rgb(${206 + tone},${158 + tone},${134 + tone})`;
+    ctx.beginPath(); ctx.moveTo(...P(F[t * 3])); ctx.lineTo(...P(F[t * 3 + 1])); ctx.lineTo(...P(F[t * 3 + 2])); ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  const data = ctx.getImageData(0, 0, W, H).data;
+  const gray = new Float32Array(W * H);
+  for (let i = 0; i < gray.length; i++) gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  let box = [1, 1, 0, 0];
+  for (let i = 0; i < N_LM; i++) box = [Math.min(box[0], lm[i * 3]), Math.min(box[1], lm[i * 3 + 1]), Math.max(box[2], lm[i * 3]), Math.max(box[3], lm[i * 3 + 1])];
+  return { lm, W, H, box, quality: 1, crop: { x: 0, y: 0, w: W, h: H, scale: 1, data }, gray: { x: 0, y: 0, w: W, h: H, scale: 1, data: gray } };
+}
+
+function errorMm(A, B) {
+  const g = similarity(A, B); const e = [];
+  for (let i = 0; i < N_LM; i++) e.push(10 * Math.hypot(...[0, 1, 2].map((r) => g.s * (g.R[r * 3] * A[i * 3] + g.R[r * 3 + 1] * A[i * 3 + 1] + g.R[r * 3 + 2] * A[i * 3 + 2]) + g.t[r] - B[i * 3 + r])));
+  return median(e);
+}
+
+async function engineTests() {
+  let canonical; let truth; let r; let glb;
+  return runTests('engine', [
+    ['El modelo local contiene la malla de la cara', async () => {
+      const res = await fetch('./models/face_landmarker.task'); assert(res.ok, 'no se encontró models/face_landmarker.task');
+      canonical = parseCanonicalMesh(new Uint8Array(await res.arrayBuffer()));
+      return `${canonical.positions.length / 3} puntos, ${canonical.faces.length / 3} triángulos`;
+    }],
+    ['Reconstruye una cara de forma conocida', async () => {
+      truth = knownFace(canonical);
+      const views = [[0, 0], [-32, 0], [-22, 4], [-12, -4], [12, 4], [22, -4], [32, 0], [0, 10], [0, -10]].map(([y, p]) => syntheticView(truth, canonical, y, p));
+      r = reconstruct({ views, mainIndex: 0, canonical, textureSize: 1024 });
+      const err = errorMm(r.control, truth);
+      assert(err < 2, `el error es de ${err.toFixed(2)} mm (máximo admitido: 2)`);
+      return `error mediano de ${err.toFixed(2)} mm, giro de ${r.yawSpan.toFixed(0)}°`;
+    }],
+    ['face_mesh.glb se crea y es válido', async () => {
+      const c = document.createElement('canvas'); c.width = c.height = r.texture.size;
+      c.getContext('2d').putImageData(new ImageData(r.texture.data, r.texture.size, r.texture.size), 0, 0);
+      const blob = await new Promise((ok) => c.toBlob(ok, 'image/png'));
+      glb = buildGlb({ ...r, image: new Uint8Array(await blob.arrayBuffer()), mime: 'image/png' });
+      const g = validateGlb(glb);
+      assert(g.vertices > N_LM && g.triangles > 898, 'la malla no está densificada');
+      return `${g.vertices} vértices, ${g.triangles} triángulos`;
+    }],
+    ['La textura tiene una resolución válida y cubre la cara', async () => {
+      const g = validateGlb(glb); const [w, h] = await imageSize(g.image, g.mime);
+      assert(w === h && validSide(w), `resolución inesperada: ${w}×${h}`);
+      assert(r.texture.coverage > 0.9, `solo cubre el ${Math.round(r.texture.coverage * 100)} %`);
+      return `${w}×${h}`;
+    }],
+    ['Un video sin rostro no produce resultados', async () => {
+      const sel = selectFrames(Array.from({ length: 5 }, (_, i) => ({ t: i, found: false })), canonical);
+      assert(sel.main === null && sel.counts.no_face === 5, 'se aceptaron fotogramas sin rostro');
+    }],
+    ['Un GLB dañado se detecta', async () => {
+      let caught = false; try { validateGlb(glb.slice(0, glb.length - 8)); } catch { caught = true; }
+      assert(caught, 'se dio por bueno un archivo cortado');
+    }],
+    ['El ZIP se puede volver a leer', async () => {
+      const bytes = new Uint8Array(await new Blob(buildZip([{ name: 'salida_3d/face_mesh.glb', bytes: glb }])).arrayBuffer());
+      const back = readZip(bytes).get('face_mesh.glb');
+      assert(back && back.length === glb.length && back.every((v, i) => v === glb[i]), 'el contenido cambió');
+    }],
+  ]);
+}
+
+/* =================================================================== salida real */
+
+/** Lee un ZIP sin compresión, como el que crea la app. Devuelve nombre → bytes. */
+function readZip(b) {
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength); const out = new Map();
+  let e = b.length - 22;
+  while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+  assert(e >= 0, 'el archivo no es un ZIP');
+  let p = dv.getUint32(e + 16, true);
+  for (let i = dv.getUint16(e + 10, true); i > 0; i--) {
+    assert(dv.getUint32(p, true) === 0x02014b50, 'el índice del ZIP está dañado');
+    assert(dv.getUint16(p + 10, true) === 0, 'el ZIP se volvió a comprimir: usa el original');
+    const size = dv.getUint32(p + 24, true); const nl = dv.getUint16(p + 28, true); const off = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nl));
+    const start = off + 30 + dv.getUint16(off + 26, true) + dv.getUint16(off + 28, true);
+    out.set(name.split('/').pop(), b.slice(start, start + size));
+    p += 46 + nl + dv.getUint16(p + 30, true) + dv.getUint16(p + 32, true);
+  }
+  return out;
+}
+
+async function zipTests(file) {
+  let files = new Map(); let report;
+  const need = (n) => { const f = files.get(n); assert(f && f.length, `falta ${n}`); return f; };
+  return runTests('zip', [
+    ['El ZIP se abre', async () => { files = readZip(new Uint8Array(await file.arrayBuffer())); return `${files.size} archivos`; }],
+    ['reconstruction.json está completo', async () => {
+      report = JSON.parse(new TextDecoder().decode(need('reconstruction.json')));
+      assert(STATUS.includes(report.status), `estado desconocido: ${report.status}`);
+      for (const k of ['frames_analyzed', 'frames_used', 'main_frame', 'mesh', 'error']) assert(k in report, `falta el campo ${k}`);
+      assert(report.frames_used > 0 && report.frames_used <= report.frames_analyzed, 'el número de fotogramas no cuadra');
+      return report.status;
+    }],
+    ['face_mesh.glb es válido y coincide con el informe', async () => {
+      const g = validateGlb(need('face_mesh.glb'));
+      assert(report && g.vertices === report.mesh.vertices && g.triangles === report.mesh.triangles, 'no coincide con reconstruction.json');
+      return `${g.vertices} vértices, ${g.triangles} triángulos`;
+    }],
+    ...['face_texture.png', 'face_uv.png'].map((n) => [`${n} tiene una resolución válida`, async () => {
+      const [w, h] = await imageSize(need(n), 'image/png');
+      assert(w === h && validSide(w), `resolución inesperada: ${w}×${h}`);
+      return `${w}×${h}`;
+    }]),
+  ]);
+}
+
+$('run-engine').addEventListener('click', async (e) => { const b = e.currentTarget; b.disabled = true; try { await engineTests(); } finally { b.disabled = false; } });
+$('zip-input').addEventListener('change', async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) await zipTests(f); });

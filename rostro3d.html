@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- La misma política de seguridad estricta que index.html. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Reconstruye en 3D el rostro de un video corto, en tu propio dispositivo: malla GLB, textura y mapa UV.">
+  <meta name="theme-color" content="#0e7490">
+  <meta name="color-scheme" content="light dark">
+  <title>Rostro 3D · FaceOverlay</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="rostro3d.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Saltar al contenido</a>
+
+  <header class="app-header">
+    <div class="brand">
+      <img src="icons/icon.svg" alt="" width="36" height="36">
+      <span class="brand-name">Rostro 3D</span>
+    </div>
+    <p class="privacy-badge" role="note">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      <span>Tus archivos nunca salen de tu dispositivo</span>
+    </p>
+  </header>
+
+  <main id="main">
+    <p><a class="back-link" href="./">← Volver a FaceOverlay</a></p>
+    <p id="engine-status" class="engine-status" role="status" aria-live="polite">Preparando el detector de rostros…</p>
+    <noscript><p class="msg msg-error">Rostro 3D necesita JavaScript activado.</p></noscript>
+    <div id="boot-error" class="boot-error-wrap"><div class="msg msg-error">
+      <p><strong>La página no terminó de cargar.</strong> Ábrela desde su dirección de GitHub Pages (no con doble clic) y comprueba que subiste <code>rostro3d.js</code>, <code>rostro3d-motor.js</code> y <code>rostro3d-visor.js</code>.</p>
+    </div></div>
+
+    <!-- 1. VIDEO -->
+    <section id="sec-video" class="step card" aria-labelledby="h-video">
+      <h2 id="h-video" tabindex="-1">1. Elige el video del rostro</h2>
+      <p class="hint">Un video de alrededor de <strong>1 minuto</strong> con una sola cara. Cuanto más gire la cabeza, mejor se calcula la profundidad.</p>
+      <details class="tips">
+        <summary>Cómo grabarlo para que salga bien</summary>
+        <ul>
+          <li>Gira la cabeza <strong>despacio</strong> de un lado al otro, hasta ver media cara, y después un poco arriba y abajo.</li>
+          <li>Boca cerrada y expresión neutra. No hables.</li>
+          <li>Luz suave y de frente, sin sombras fuertes. Pelo recogido y sin gafas.</li>
+          <li>La cara debe ocupar al menos un tercio del alto de la imagen y no salirse del cuadro.</li>
+        </ul>
+      </details>
+      <input id="video-input" class="file-input" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov">
+      <label for="video-input" class="file-label">
+        <span class="btn btn-primary btn-block">Elegir video</span>
+        <span class="file-meta">MP4 o MOV (también WebM) · de 3 s a 3 min</span>
+      </label>
+      <div id="video-preview" class="video-preview" hidden>
+        <video id="video-el" controls playsinline muted preload="metadata" aria-label="Vista previa del video elegido"></video>
+        <dl id="video-info" class="info-list"></dl>
+      </div>
+      <div id="video-msg" class="msg" role="status" aria-live="polite" hidden></div>
+    </section>
+
+    <!-- 2. CONSENTIMIENTO Y PROCESO -->
+    <section id="sec-run" class="step card" aria-labelledby="h-run" hidden>
+      <h2 id="h-run" tabindex="-1">2. Confirma y reconstruye</h2>
+      <div class="msg msg-warn" role="note"><strong>El rostro es un dato biométrico.</strong> Un modelo 3D con textura permite reconocer a la persona. Guárdalo con cuidado y no lo compartas sin permiso.</div>
+      <fieldset class="consent run-consent">
+        <legend class="visually-hidden">Confirmaciones obligatorias</legend>
+        <label class="check"><input type="checkbox" id="c-own" required><span>El rostro es <strong>mío</strong> o la persona me dio su <strong>consentimiento explícito</strong> para crear un modelo 3D de su cara.</span></label>
+        <label class="check"><input type="checkbox" id="c-use" required><span>No lo usaré para suplantar a nadie, engañar, acosar ni superar un reconocimiento facial.</span></label>
+      </fieldset>
+      <div id="run-idle" class="actions"><button id="start" class="btn btn-primary" type="button" disabled>Reconstruir en 3D</button></div>
+      <div id="run-active" class="process-running" hidden>
+        <label for="progress" class="progress-label">Progreso: <span id="progress-pct">0 %</span></label>
+        <progress id="progress" max="100" value="0"></progress>
+        <p id="progress-detail" class="progress-detail">Preparando…</p>
+        <p id="progress-sr" class="visually-hidden" role="status" aria-live="polite"></p>
+        <figure class="scan-figure">
+          <canvas id="scan" width="480" height="270" role="img" aria-label="Fotograma que se está analizando con los puntos de la cara"></canvas>
+          <figcaption>Puntos detectados. Mantén esta pestaña visible y la pantalla encendida.</figcaption>
+        </figure>
+        <div class="actions"><button id="cancel" class="btn btn-danger" type="button">Cancelar</button></div>
+      </div>
+      <div id="run-msg" class="msg" role="alert" hidden></div>
+      <div id="fail-actions" class="actions actions-stack" hidden><a id="fail-json" class="btn btn-block" href="#" download="reconstruction.json">Descargar informe (reconstruction.json)</a></div>
+    </section>
+
+    <!-- 3. RESULTADO -->
+    <section id="sec-result" class="step card" aria-labelledby="h-result" hidden>
+      <h2 id="h-result" tabindex="-1">3. Tu rostro en 3D</h2>
+      <div id="result-msg" class="msg" role="status"></div>
+      <figure>
+        <canvas id="viewer" class="viewer3d" tabindex="0" role="img" aria-label="Modelo 3D del rostro. Arrastra o usa las flechas para girarlo."></canvas>
+        <figcaption>Arrastra para girar · pellizca o usa la rueda para acercar</figcaption>
+      </figure>
+      <div class="actions viewer-actions">
+        <button id="view-front" class="btn btn-small" type="button">Ver de frente</button>
+        <button id="view-relief" class="btn btn-small" type="button" aria-pressed="false">Ver solo el relieve</button>
+      </div>
+      <div class="preview-grid">
+        <figure><img id="img-texture" alt="Textura del rostro desplegada"><figcaption>face_texture.png</figcaption></figure>
+        <figure><img id="img-uv" alt="Mapa UV del rostro con ojos, cejas, nariz y boca marcados"><figcaption>face_uv.png</figcaption></figure>
+      </div>
+      <dl id="result-info" class="info-list"></dl>
+      <div class="actions actions-stack">
+        <a id="dl-zip" class="btn btn-primary btn-block" href="#" download="salida_3d.zip">Descargar todo (ZIP)</a>
+        <button id="share" class="btn btn-block" type="button" hidden>Compartir o guardar</button>
+      </div>
+      <p class="hint files-hint">O por separado:</p>
+      <div class="file-links">
+        <a id="dl-glb" class="btn btn-small" href="#" download="face_mesh.glb">face_mesh.glb</a>
+        <a id="dl-texture" class="btn btn-small" href="#" download="face_texture.png">face_texture.png</a>
+        <a id="dl-uv" class="btn btn-small" href="#" download="face_uv.png">face_uv.png</a>
+        <a id="dl-json" class="btn btn-small" href="#" download="reconstruction.json">reconstruction.json</a>
+      </div>
+      <div class="actions"><button id="restart" class="btn" type="button">Usar otro video</button></div>
+    </section>
+
+    <details class="card about">
+      <summary>Qué puede y qué no puede hacer</summary>
+      <ul>
+        <li>Calcula la forma con 468 puntos de la cara vistos desde varios ángulos. Capta las proporciones de ojos, nariz, boca, pómulos y contorno; <strong>no</strong> capta arrugas, poros ni orejas. No sirve para medir.</li>
+        <li>No incluye pelo, cuello ni la parte de atrás de la cabeza.</li>
+        <li>Si la cabeza casi no gira, la profundidad se estima a partir de una cara promedio y el resultado se marca como <em>parcial</em>.</li>
+        <li>Todo se calcula en tu dispositivo. Los archivos solo existen en la memoria de esta pestaña hasta que los descargas.</li>
+      </ul>
+    </details>
+  </main>
+
+  <footer class="app-footer"><p>Uso responsable: solo con tu rostro o el de personas que dieron su consentimiento.</p></footer>
+</body>
+</html>

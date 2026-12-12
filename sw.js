@@ -9,7 +9,7 @@
  * Para publicar una versión nueva, cambia VERSION: el navegador descargará todo de nuevo
  * y la app ofrecerá el botón «Actualizar».
  */
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 // El nombre incluye la carpeta del sitio: en GitHub Pages varios proyectos comparten el mismo
 // origen (usuario.github.io) y así cada copia de la app solo gestiona su propia caché.
 const SCOPE = self.registration.scope;
@@ -26,6 +26,10 @@ const ASSETS = [
   './capcut.js',
   './analysis.js',
   './worker.js',
+  './rostro3d.html',
+  './rostro3d.js',
+  './rostro3d-motor.js',
+  './rostro3d-visor.js',
   './manifest.json',
   './icons/icon.svg',
   './icons/icon-192.png',

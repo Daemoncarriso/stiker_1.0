@@ -11,6 +11,9 @@ cara del video en cada cuadro, siguiendo su posición, tamaño y giro. Además d
 resultante, el seguimiento se puede exportar como keyframes de posición, escala, rotación y
 opacidad para animar la misma imagen en CapCut.
 
+Incluye además el módulo **Rostro 3D**, que crea un modelo 3D con textura a partir de un video
+corto de una cara. Ver [Rostro 3D](#rostro-3d).
+
 > **Tus archivos nunca salen de tu dispositivo.**
 
 ---
@@ -160,6 +163,11 @@ faceoverlay/
 ├── analysis.js             Análisis del movimiento: puntos críticos y keyframes adaptativos
 ├── capcut.js               Conversión de los keyframes al formato de CapCut e inserción en draft_content.json
 ├── worker.js               Detección con MediaPipe (Web Worker) + bloqueo de red
+├── rostro3d.html           Página «Rostro 3D»
+├── rostro3d.js             Rostro 3D: lectura del video, archivos de salida e informe
+├── rostro3d-motor.js       Rostro 3D: cálculo de la forma, la malla y la textura (Web Worker)
+├── rostro3d-visor.js       Rostro 3D: visor WebGL
+├── pruebas-3d.html / .js   Pruebas de Rostro 3D (se abren en el navegador)
 ├── sw.js                   Service worker (caché para uso sin conexión)
 ├── manifest.json           Manifiesto de la PWA
 ├── .nojekyll               Evita que GitHub Pages procese el sitio con Jekyll
@@ -407,6 +415,87 @@ borde. Si el proyecto ya tiene algún keyframe, se copia su estructura para los 
   **Invertir el sentido de la rotación**.
 - Si el clip de video está girado, volteado o tiene sus propios keyframes, la app avisa: esos
   cambios no se tienen en cuenta.
+
+## Rostro 3D
+
+Crea un modelo 3D con textura a partir de un video de alrededor de 1 minuto. Todo ocurre en el
+navegador: **no necesita Python** ni ningún programa aparte, funciona en el móvil y sin conexión.
+
+### Cómo se usa
+
+1. Abre la app y pulsa **Abrir Rostro 3D** (o entra en `rostro3d.html`).
+2. Elige un video MP4 o MOV (también WebM) de 3 s a 3 min con una sola cara.
+3. Marca las dos confirmaciones de consentimiento y pulsa **Reconstruir en 3D**.
+4. Gira el modelo en pantalla y descarga `salida_3d.zip`, o cada archivo por separado.
+
+Cómo grabar: gira la cabeza despacio de un lado al otro hasta ver media cara y luego un poco
+arriba y abajo; boca cerrada, expresión neutra, luz suave de frente, pelo recogido, sin gafas y
+con la cara ocupando al menos un tercio del alto.
+
+### Archivos de salida
+
+| Archivo | Contenido |
+|---|---|
+| `face_mesh.glb` | Malla (7257 vértices, 14 368 triángulos) con UV, normales y textura incrustada. glTF 2.0 |
+| `face_texture.png` | Textura de la piel, 2048×2048 (1024×1024 si la cara se ve pequeña), con transparencia fuera de la cara |
+| `face_uv.png` | Mapa UV plano con ojos, cejas, nariz, boca y contorno marcados |
+| `reconstruction.json` | Fotogramas analizados y usados, recuadro de la cara en el fotograma principal, vértices y triángulos, calidad, avisos, error y `status` |
+
+`status` vale `success`, `partial` (se puede usar, con las limitaciones de `warnings`) o `failed`
+(`error` explica el motivo). Si falla, la página ofrece descargar el informe.
+
+Para abrir el modelo en Blender: *Archivo → Importar → glTF 2.0*.
+
+### Cómo funciona
+
+1. **Análisis.** Toma entre 40 y 180 fotogramas y detecta la cara en cada uno. Descarta los que no
+   tienen cara y los que salen borrosos, repetidos o con la cara muy pequeña.
+2. **Selección.** Busca el tramo más nítido, con expresión neutra y giro suave. De él elige hasta 20
+   fotogramas de ángulos distintos para la forma y 8 para la textura.
+3. **Forma.** Los 468 puntos de MediaPipe son los mismos en todos los fotogramas, así que sirven de
+   correspondencias. Se calcula la posición de la cámara en cada uno y se ajustan a la vez
+   cámaras y puntos (ajuste de haces). Después se corrigen los puntos comparando la piel entre
+   fotogramas y se estima el zoom de la cámara.
+4. **Malla.** Parte de la malla que trae el propio modelo de MediaPipe, con su mapa UV, y la
+   subdivide dos veces para suavizarla.
+5. **Textura.** Combina los fotogramas que mejor ven cada zona e iguala su brillo. Lo que tapan el
+   pelo o el fondo se rellena con el color de piel cercano.
+
+### Por qué no usa COLMAP, OpenMVS ni DECA
+
+- No funcionan dentro de un navegador, y menos en un teléfono.
+- COLMAP y OpenMVS suponen un objeto rígido y con mucho detalle. La piel tiene poco, y la cara se
+  mueve respecto al fondo.
+- DECA y EMOCA necesitan PyTorch y sus licencias solo permiten la investigación no comercial, así
+  que no conviene publicarlos en este repositorio.
+
+MediaPipe Face Landmarker ya formaba parte de la app, ocupa menos de 4 MB y su licencia (Apache 2.0)
+permite publicarlo en GitHub. El módulo no añade dependencias.
+
+### Limitaciones
+
+- **No es un escáner.** Capta las proporciones de la cara, no arrugas, poros ni orejas. Suaviza los
+  rasgos muy marcados hacia una cara promedio, sobre todo lo que sobresale la nariz.
+- **El tamaño no es real.** Un video no permite saber cuánto mide la cara: el modelo usa el tamaño de
+  una cara promedio. No sirve para medir ni para uso médico.
+- No incluye pelo, cuello ni la parte de atrás de la cabeza.
+- Con poco giro (menos de 25°) la profundidad sale de una cara promedio y el resultado es `partial`.
+- La luz del video queda en la textura: los brillos y las sombras fuertes se ven en el modelo.
+- Las zonas tapadas por pelo o gafas se rellenan con un color liso.
+- Mantén la pestaña visible mientras trabaja. Si la ocultas, se pausa.
+
+### Privacidad
+
+El rostro es un **dato biométrico**. Un modelo 3D con textura permite reconocer a la persona: crea
+solo el tuyo o el de quien te dio su **consentimiento explícito**, guárdalo con cuidado y bórralo
+cuando no lo necesites. Nada se envía ni se guarda: los archivos viven en la memoria de la pestaña
+hasta que los descargas.
+
+### Pruebas automáticas
+
+Abre `pruebas-3d.html` y pulsa **Ejecutar pruebas**. Comprueba el motor con una cara artificial de
+forma conocida. En la misma página puedes elegir tu `salida_3d.zip` para verificar que el GLB es
+válido, que las imágenes tienen una resolución correcta y que el informe está completo.
 
 ## Licencias de terceros
 

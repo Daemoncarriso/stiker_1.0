@@ -346,6 +346,18 @@ export function createEngine() {
     };
   }
 
+  /** Fotograma suelto para «Rostro 3D»: todos los landmarks de la cara más grande, con z. */
+  async function detectFace3D(bitmap) {
+    if (!landmarker) throw codedError('ENGINE_INIT', 'El detector no está listo.');
+    await setMode('IMAGE');
+    const res = landmarker.detect(bitmap);
+    const face = largestFace(res.faceLandmarks);
+    if (!face) return { found: false, faces: 0 };
+    const flat = new Float32Array(face.lm.length * 3);
+    face.lm.forEach((p, i) => { flat[3 * i] = p.x; flat[3 * i + 1] = p.y; flat[3 * i + 2] = p.z; });
+    return { found: true, faces: res.faceLandmarks.length, landmarks: flat, box: face.box };
+  }
+
   /** Cuadro de video (modo VIDEO). Solo devuelve los anclajes y el color medio. */
   async function detectVideo(bitmap, tsMs) {
     if (!landmarker) throw codedError('ENGINE_INIT', 'El detector no está listo.');
@@ -373,7 +385,7 @@ export function createEngine() {
     landmarker = null;
   }
 
-  return { init, detectImage, detectVideo, resetVideo, close, get delegate() { return delegate; } };
+  return { init, detectImage, detectFace3D, detectVideo, resetVideo, close, get delegate() { return delegate; } };
 }
 
 /* ------------------------------------------------------------------ modo Worker */
@@ -399,6 +411,12 @@ if (IS_WORKER) {
         }
         case 'image': {
           const result = await engine.detectImage(msg.bitmap);
+          msg.bitmap.close();
+          reply({ id, ok: true, result }, result.landmarks ? [result.landmarks.buffer] : []);
+          break;
+        }
+        case 'face3d': {
+          const result = await engine.detectFace3D(msg.bitmap);
           msg.bitmap.close();
           reply({ id, ok: true, result }, result.landmarks ? [result.landmarks.buffer] : []);
           break;

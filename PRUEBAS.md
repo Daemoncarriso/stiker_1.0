@@ -51,6 +51,19 @@ Antes de empezar:
 | 29 | **Respaldo si falla la lectura directa** | (Desarrollo) abrir con `?decfail` en el entorno de pruebas. | El proceso termina con la reproducción y avisa: «La lectura directa del video falló en este dispositivo…». |
 | 23 | **Oclusión breve** | Video en el que una mano tapa la cara menos de medio segundo. | La imagen no parpadea: el hueco se interpola. Si la tapa más tiempo, se oculta y vuelve a aparecer (puntos «Se pierde la cara» / «Aparece la cara»). |
 
+### Rostro 3D
+
+| # | Prueba | Pasos | Resultado esperado |
+|---|---|---|---|
+| R1 | **Pruebas automáticas** | Abrir `pruebas-3d.html` → Ejecutar pruebas. | «Las 7 pruebas pasan.» |
+| R2 | **Video de 1 min girando la cabeza** | `rostro3d.html` → elegir el video → 2 confirmaciones → Reconstruir. | Modelo reconocible con ojos, nariz, boca y contorno en su sitio. Textura sin fondo ni ropa. `status: success`. |
+| R3 | **Archivos** | Descargar `salida_3d.zip` y elegirlo en `pruebas-3d.html`. | «Las 5 pruebas pasan.» |
+| R4 | **Abrir en Blender** u otro visor GLB | Importar `face_mesh.glb`. | Se ve la cara con su textura, derecha y mirando al frente. |
+| R5 | **Cabeza casi quieta** | Video mirando siempre al frente. | `partial`, con el aviso de cuántos grados gira la cabeza. |
+| R6 | **Sin rostro / borroso / muy corto** | Un video de cada tipo. | Sin rostro: `failed`, con el motivo y el informe descargable. Borroso: `partial`, con aviso. Menos de 3 s: no se acepta. |
+| R7 | **Cancelar** | Cancelar durante el análisis y durante el cálculo. | «Reconstrucción cancelada…» y se puede repetir enseguida. |
+| R8 | **Sin conexión** | Modo avión tras una visita completa. | Funciona igual. |
+
 ## 2. Privacidad (obligatoria en cada navegador)
 
 | # | Prueba | Resultado esperado |
@@ -88,3 +101,5 @@ Repite al menos las pruebas 1, 2, 4, 5, 7, 8, 15 y P1 en cada uno:
 | 2026-12-11 | Chromium 156 de escritorio | 4, 25 (simulado) | Correcto | Versión 1.2.2. Se hizo fallar con AbortError 1 de cada 4 play() (modo principal) y 1 de cada 3 (modo compatible): en ambos casos la reproducción se reanudó y el video terminó al 100 %. |
 | 2026-12-11 | Chromium 156 de escritorio | 4, 22, 26 | Correcto | Versión 1.2.3. Análisis a 15 instantes/s: mismos 17 puntos críticos, 29–30 keyframes y desviación máx. 5,2–5,9 px (antes 31 y 5,9 px); los keyframes siguen alineados con la cara. Tiempo en este equipo: modo principal 22 s, igual que antes (fase 1 ≈ 10–11 s y fase 2 ≈ 10,5 s; al acelerar, el navegador perdía cuadros y recuperarlos costaba lo mismo que se ganaba). Modo compatible: 19 s (antes 23 s). |
 | 2026-12-11 | Chromium 156 de escritorio | 4, 9, 20, 22, 27, 28, 29 | Correcto | Versión 1.3.0 (lectura directa). MP4 H.264 de 10 s: 11–12 s (antes 22 s), mismos 17 puntos críticos y 29 keyframes; 300 cuadros y AAC copiado; el cuadro de salida coincide en tiempo con el original (comparado con ffmpeg). MP4 de 1 min: 54 s. HEVC (hvc1): directa, 8 s. Vertical con rotación 90°: sale derecho, igual que ffmpeg. WebM: reproduciendo, 23 s. Fallo simulado del decodificador: terminó reproduciendo y avisó. Sin codificador H.264 (`?noenc`): análisis directo y grabación en tiempo real, 16 s. Video sin cara: correcto. |
+| 2026-12-12 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | R1, R2, R3, R5, R6, R7, R8, 4 | Correcto | Versión 1.4.0 (Rostro 3D). Con una cabeza **sintética** de forma conocida en video: distancia mediana de 0,9 mm a la superficie real (1,9 mm una cara promedio sin ajustar; 95 % de los puntos a menos de 2,7 mm). Video de 1 min: 28 s. También con video vertical girado y sin Web Worker. La app principal da lo mismo que la 1.3.0 (17 puntos críticos, 29 keyframes, 12 s). |
+| | Rostro 3D con el video de una persona real, en un teléfono | R2, R4 | **Pendiente** | Tampoco se ha abierto el GLB en Blender; solo se comprobó su estructura. |
