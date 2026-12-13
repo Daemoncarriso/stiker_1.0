@@ -1,15 +1,16 @@
 /**
  * FaceOverlay — rostro3d.js
  *
- * Página «Rostro 3D»: lee el video, elige los mejores fotogramas, pide la reconstrucción al motor
- * (rostro3d-motor.js, en un Web Worker) y prepara los archivos:
+ * Página «Rostro 3D»: lee uno o varios videos de la misma persona, elige los mejores fotogramas de
+ * cada uno, pide la reconstrucción al motor (rostro3d-motor.js, en un Web Worker), que superpone
+ * los resultados, y prepara los archivos:
  *   face_mesh.glb · face_texture.png · face_uv.png · reconstruction.json
  *
  * Es independiente de app.js: no comparte estado con el flujo de superposición.
  */
 import { createEngine, installNetworkGuard, ASSETS } from './worker.js';
 import {
-  N_LM, REGIONS, codedError, parseCanonicalMesh, selectFrames, sharpnessOf, thumbOf, reconstruct, buildGlb, validateGlb, buildZip,
+  N_LM, REGIONS, codedError, parseCanonicalMesh, selectFrames, sharpnessOf, thumbOf, coveredShare, reconstruct, buildGlb, validateGlb, buildZip,
 } from './rostro3d-motor.js';
 import { FaceViewer } from './rostro3d-visor.js';
 
@@ -17,6 +18,12 @@ installNetworkGuard(window);
 
 const MIN_S = 3;
 const MAX_S = 180;
+const MAX_VIDEOS = 4;
+// Según cuántos videos haya (1 a 4): fotogramas que se analizan, y los que se usan para la forma y
+// para la textura, por video. Así el tiempo y la memoria no crecen sin límite en el celular.
+const ANALYZED = [180, 120, 90, 70];
+const GEOMETRY = [20, 14, 10, 8];
+const TEXTURE = [8, 6, 4, 3];
 const ANALYSIS_SIDE = 960;  // lado mayor al analizar
 const FULL_SIDE = 2560;     // lado mayor al releer los fotogramas elegidos
 const CROP_SIDE = 1100;     // lado mayor de cada recorte para la textura
@@ -114,7 +121,7 @@ ready.catch((e) => { console.error(e); $('engine-status').textContent = friendly
 /* =================================================================== video */
 
 const video = $('video-el');
-const state = { video: null, job: null, viewer: null, resultUrls: [], files: null };
+const state = { videos: [], video: null, job: null, reading: false, viewer: null, resultUrls: [], files: null };
 
 function waitEvent(target, ok, { timeout = 15000, signal } = {}) {
   return new Promise((resolve, reject) => {
@@ -161,19 +168,17 @@ async function whenVisible(signal) {
   }
 }
 
-let token = 0;
-async function handleVideo(file) {
-  if (state.job || !file) return;
-  const mine = ++token;
-  clearResult();
-  if (state.video) freeUrl(state.video.url);
-  state.video = null;
-  $('sec-run').hidden = true; $('video-preview').hidden = true; $('run-msg').hidden = true; $('fail-actions').hidden = true;
-  for (const c of ['c-own', 'c-use']) $(c).checked = false;
-  updateStart();
-  const msg = $('video-msg');
-  if (!VIDEO_TYPES.test(file.type) && !VIDEO_EXT.test(file.name)) { showMsg(msg, 'error', 'Formato no soportado. Elige un video MP4 o MOV.'); return; }
-  showMsg(msg, 'info', 'Leyendo el video…');
+/** Pone un video de la lista en el reproductor y espera a que se pueda leer. */
+async function openVideo(v, signal) {
+  state.video = v;
+  if (video.src !== v.url) { video.preload = 'auto'; video.src = v.url; video.load(); }
+  if (video.readyState >= 2) return;
+  try { await waitEvent(video, 'loadeddata', { timeout: 8000, signal }); } catch (e) { if (signal.aborted || video.error) throw e; } // iOS a veces no carga nada hasta el primer salto
+}
+
+/** Comprueba que el archivo se puede leer y devuelve sus datos. */
+async function probe(file) {
+  if (!VIDEO_TYPES.test(file.type) && !VIDEO_EXT.test(file.name)) throw codedError('TYPE', 'Formato no soportado. Elige videos MP4 o MOV.');
   const url = makeUrl(file);
   try {
     const meta = waitEvent(video, 'loadedmetadata', { timeout: 20000 });
@@ -185,25 +190,68 @@ async function handleVideo(file) {
     }
     const { duration, videoWidth: width, videoHeight: height } = video;
     if (!Number.isFinite(duration) || duration <= 0 || !width || !height) throw codedError('VIDEO', 'El archivo no tiene una pista de video legible.');
-    if (duration < MIN_S) throw codedError('TOO_SHORT', `El video dura ${nf(duration)} s. Hacen falta al menos ${MIN_S} s; lo ideal es 1 minuto.`);
-    if (duration > MAX_S + 1) throw codedError('TOO_LONG', `El video dura ${nf(duration / 60)} min. El máximo es de 3 minutos: recórtalo a 1 minuto, aproximadamente.`);
-    if (mine !== token) { freeUrl(url); return; }
-    state.video = { file, url, duration, width, height };
-    fillInfo($('video-info'), [['Archivo', file.name], ['Duración', `${nf(duration, 0)} s`], ['Resolución', `${width}×${height}`]]);
-    $('video-preview').hidden = false; $('sec-run').hidden = false;
-    if (duration < 20) showMsg(msg, 'warn', 'El video es corto. Funcionará si la cabeza gira lo suficiente, aunque con 1 minuto suele salir mejor.');
-    else msg.hidden = true;
-  } catch (e) {
-    freeUrl(url);
-    if (mine !== token) return;
-    console.error(e);
-    video.removeAttribute('src'); video.load();
-    showMsg(msg, 'error', friendly(e));
-  } finally {
-    $('video-input').value = '';
-  }
+    if (duration < MIN_S) throw codedError('TOO_SHORT', `Dura ${nf(duration)} s. Hacen falta al menos ${MIN_S} s; lo ideal es 1 minuto.`);
+    if (duration > MAX_S + 1) throw codedError('TOO_LONG', `Dura ${nf(duration / 60)} min. El máximo es de 3 minutos: recórtalo a 1 minuto, aproximadamente.`);
+    return { file, url, duration, width, height };
+  } catch (e) { freeUrl(url); throw e; }
 }
 
+async function handleVideos(list) {
+  const files = Array.from(list || []);
+  if (state.job || state.reading || !files.length) return;
+  state.reading = true;
+  clearResult();
+  $('run-msg').hidden = true; $('fail-actions').hidden = true;
+  for (const c of ['c-own', 'c-use']) $(c).checked = false; // la confirmación vale para estos videos, no para otros
+  updateStart();
+  const problems = [];
+  for (const file of files) {
+    if (state.videos.length >= MAX_VIDEOS) { problems.push(`Se pueden fusionar hasta ${MAX_VIDEOS} videos: los demás no se añadieron.`); break; }
+    if (state.videos.some((v) => v.file.name === file.name && v.file.size === file.size && v.file.lastModified === file.lastModified)) { problems.push(`«${file.name}» ya está en la lista. Elige otra grabación: repetir la misma no añade información.`); continue; }
+    showMsg($('video-msg'), 'info', `Leyendo «${file.name}»…`);
+    try { state.videos.push(await probe(file)); } catch (e) { console.error(e); problems.push(`«${file.name}»: ${friendly(e)}`); }
+  }
+  state.reading = false;
+  $('video-input').value = '';
+  showVideo(state.videos[state.videos.length - 1]);
+  renderVideos(problems);
+}
+
+function showVideo(v) {
+  state.video = v || null;
+  if (!v) { video.removeAttribute('src'); video.load(); } else if (video.src !== v.url) { video.src = v.url; video.load(); }
+}
+
+/** Lista de videos elegidos y consejo sobre lo que falta. */
+function renderVideos(problems = []) {
+  const n = state.videos.length;
+  $('video-list').replaceChildren(...state.videos.map((v, i) => {
+    const li = document.createElement('li'); li.className = v === state.video ? 'current' : '';
+    const info = document.createElement('span'); info.className = 'video-name';
+    info.append(Object.assign(document.createElement('strong'), { textContent: `Video ${i + 1}` }), Object.assign(document.createElement('small'), { textContent: `${v.file.name} · ${nf(v.duration, 0)} s · ${v.width}×${v.height}` }));
+    const button = (text, label, fn) => { const b = Object.assign(document.createElement('button'), { type: 'button', className: 'btn btn-small', textContent: text }); b.setAttribute('aria-label', `${label} el video ${i + 1}`); b.addEventListener('click', fn); return b; };
+    const see = button('Ver', 'Ver', () => { if (state.job) return; showVideo(v); renderVideos(); });
+    const drop = button('Quitar', 'Quitar', () => {
+      if (state.job) return;
+      state.videos.splice(state.videos.indexOf(v), 1);
+      if (state.video === v) showVideo(state.videos[0]);
+      freeUrl(v.url); clearResult(); $('run-msg').hidden = true; $('fail-actions').hidden = true;
+      renderVideos(); $('h-video').focus({ preventScroll: true });
+    });
+    see.hidden = n < 2 || v === state.video;
+    li.append(info, see, drop);
+    return li;
+  }));
+  $('video-preview').hidden = !n; $('sec-run').hidden = !n;
+  $('pick-label').textContent = n ? 'Añadir otro video' : 'Elegir videos';
+  $('video-pick').hidden = n >= MAX_VIDEOS;
+  $('start').textContent = n > 1 ? `Fusionar ${n} videos en 3D` : 'Reconstruir con 1 video';
+  const tips = [...problems];
+  if (n === 1) tips.push('Añade al menos un video más de la misma persona para fusionarlos. Con uno solo también se puede crear el modelo, pero saldrá menos completo.');
+  if (state.videos.some((v) => v.duration < 20)) tips.push('Hay algún video corto. Funcionará si la cabeza gira lo suficiente.');
+  if (tips.length) showMsg($('video-msg'), problems.length ? 'error' : n === 1 ? 'info' : 'warn', tips); else $('video-msg').hidden = true;
+  updateStart();
+}
 /* =================================================================== lectura de fotogramas */
 
 function canvasOf(w, h, read = false) {
@@ -224,9 +272,9 @@ function drawScan(source, lm, W, H) {
 }
 
 /** Paso 1: muestrea el video entero a baja resolución. */
-async function analyze(signal, progress) {
+async function analyze(limit, signal, progress) {
   const { duration, width, height } = state.video;
-  const n = clamp(Math.round(duration * 3), 40, 180);
+  const n = clamp(Math.round(duration * 3), 40, limit);
   const k = Math.min(1, ANALYSIS_SIDE / Math.max(width, height));
   const W = Math.round(width * k); const H = Math.round(height * k);
   const frame = canvasOf(W, H); const face = canvasOf(192, 192, true);
@@ -248,7 +296,7 @@ async function analyze(signal, progress) {
     }
     out.push(f);
     if (performance.now() - lastDraw > 100) { lastDraw = performance.now(); drawScan(frame.c, f.lm, W, H); }
-    progress((i + 1) / n, `Analizando el video: fotograma ${i + 1} de ${n}`);
+    progress((i + 1) / n, `fotograma ${i + 1} de ${n}`);
   }
   return out;
 }
@@ -298,7 +346,7 @@ async function readSelected(sel, signal, progress) {
     }
     drawScan(frame.c, view.lm, W, H);
     views.push(view);
-    progress((i + 1) / all.length, `Leyendo los mejores fotogramas: ${i + 1} de ${all.length}`);
+    progress((i + 1) / all.length, `mejores fotogramas, ${i + 1} de ${all.length}`);
   }
   frame.c.width = 0;
   return views;
@@ -306,9 +354,9 @@ async function readSelected(sel, signal, progress) {
 
 /** Ejecuta el motor en un Worker; si el navegador no lo admite, en la página. */
 function runEngine(input, signal, progress) {
-  const labels = { shape: 'Calculando la forma 3D…', mesh: 'Construyendo la malla…', texture: 'Proyectando la textura…' };
-  const report = (stage, p) => progress({ shape: 0.6 * p, mesh: 0.6, texture: 0.62 + 0.38 * p }[stage], labels[stage]);
-  return new Promise((resolve, reject) => {
+  const many = new Set(input.views.map((v) => v.video)).size > 1;
+  const label = { shape: (p) => (p > 0.42 ? (many ? 'Superponiendo los modelos y afinando la superficie…' : 'Afinando la superficie…') : many ? 'Calculando la forma de cada video…' : 'Calculando la forma 3D…'), mesh: () => 'Construyendo la malla…', texture: () => 'Combinando la piel de todos los fotogramas…' };
+  const report = (stage, p) => progress({ shape: 0.75 * p, mesh: 0.75, texture: 0.76 + 0.24 * p }[stage], label[stage](p));  return new Promise((resolve, reject) => {
     let worker; let alive = false;
     const local = async () => { report('shape', 0); await sleep(30); try { resolve(reconstruct(input)); } catch (e) { reject(e); } };
     try { worker = new Worker(new URL('./rostro3d-motor.js', import.meta.url), { type: 'module' }); } catch { local(); return; }
@@ -329,6 +377,13 @@ function runEngine(input, signal, progress) {
 
 const toBlob = (c, type, q) => new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(codedError('IMAGE', 'El navegador no pudo crear la imagen.'))), type, q));
 const bytesOf = async (blob) => new Uint8Array(await blob.arrayBuffer());
+
+/** Relieve fino de la piel (mapa de normales) como lienzo. */
+function reliefCanvas({ data, size }) {
+  const { c, ctx } = canvasOf(size, size);
+  ctx.putImageData(new ImageData(data, size, size), 0, 0);
+  return c;
+}
 
 function textureCanvases(tex) {
   const png = document.createElement('canvas');
@@ -376,34 +431,38 @@ function drawUvMap(canonical, size = 2048) {
 /* =================================================================== informe */
 
 function baseReport() {
-  const v = state.video;
   return {
-    module: 'face-reconstruction', version: 1, status: 'failed', error: null, warnings: [],
-    method: 'multiview-landmarks', model: 'MediaPipe Face Landmarker',
-    video: { duration_s: round(v.duration), width: v.width, height: v.height },
-    frames_analyzed: 0, frames_used: 0, frames_used_texture: 0, frames_discarded: null, segment: null, main_frame: null,
+    module: 'face-reconstruction', version: 2, status: 'failed', error: null, warnings: [],
+    method: 'multiview-landmarks + multiview-depth-voting', model: 'MediaPipe Face Landmarker',
+    videos: state.videos.map((v, i) => ({ video: i + 1, duration_s: round(v.duration), width: v.width, height: v.height, used: false, reason: null })),
+    frames_analyzed: 0, frames_used: 0, frames_used_texture: 0, main_frame: null, fusion: null,
     mesh: { vertices: 0, triangles: 0 }, texture: null, quality: null, files: ['reconstruction.json'], privacy_notice: PRIVACY,
   };
 }
 
-function judge(report, sel, r) {
+function judge(report, picked, r) {
   const w = report.warnings;
   let partial = false;
   const flag = (bad, text) => { if (bad) { partial = true; w.push(text); } };
+  const used = picked.reduce((a, p) => a + p.sel.geometry.length, 0);
+  for (const v of report.videos) flag(!v.used, `El video ${v.video} no se usó. ${v.reason}`);
+  flag(report.videos.length > 1 && picked.length < 2, 'Solo sirvió un video, así que no hubo fusión.');
+  const far = Math.max(0, ...r.differences.map((d) => d.mm));
+  flag(far > 3.5, `Las formas calculadas en cada video se diferencian bastante (${nf(far)} mm). Comprueba que en todos aparece la misma persona y con la misma expresión.`);
+  if (far > 2.5 && far <= 3.5) w.push(`Las formas de los videos se diferencian en ${nf(far)} mm. Puede ser normal si muestran lados distintos; asegúrate de que es la misma persona.`);
   flag(r.yawSpan < 25, `La cabeza gira solo ${nf(r.yawSpan, 0)}° de lado a lado: la profundidad se apoya en una cara promedio. Con 60° o más se calcula mejor.`);
-  flag(sel.geometry.length < 8, `Solo hay ${sel.geometry.length} fotogramas útiles y distintos; lo recomendable son 8 o más.`);
-  flag(r.texture.coverage < 0.9, `El ${nf((1 - r.texture.coverage) * 100, 0)} % de la textura no se ve en el video y se rellenó con color de piel.`);
-  flag(sel.main.sharp < 0.005, 'El video entero se ve borroso: la forma y la textura tendrán poco detalle. Limpia la lente, graba con más luz y deja que la cámara enfoque la cara.');
+  flag(used < 8, `Solo hay ${used} fotogramas útiles y distintos; lo recomendable son 8 o más.`);
+  flag(r.texture.coverage < 0.9, `El ${nf((1 - r.texture.coverage) * 100, 0)} % de la textura no se ve en ningún video y se rellenó con color de piel.`);
+  flag(picked.every((p) => p.sel.main.sharp < 0.005), 'Todo se ve borroso: la forma y la textura tendrán poco detalle. Limpia la lente, graba con más luz y deja que la cámara enfoque la cara.');
   flag(r.residual > 0.03, 'Los puntos no encajan bien entre fotogramas (gestos o movimiento rápido): la forma puede ser menos fiel.');
   flag(r.check.flippedArea > 0.01 || r.check.degenerate > 0, 'La malla tiene algunos triángulos deformados.');
-  if (r.texture.cleaned > 0.12) w.push(`El ${nf(r.texture.cleaned * 100, 0)} % de la textura estaba tapado (pelo, sombra o accesorios) y se rellenó con color de piel.`);
-  if (r.faceHeight < 250) w.push('La cara se ve pequeña en el video: la textura tendrá poco detalle.');
-  if (sel.counts.severalFaces) w.push('Hay más de una cara en algunos fotogramas: se usó la más grande.');
+  if (r.texture.cleaned > 0.12) w.push(`El ${nf(r.texture.cleaned * 100, 0)} % de la textura estaba tapado en todos los videos (pelo, sombra o accesorios) y se rellenó con color de piel.`);
+  if (r.faceHeight < 250) w.push('La cara se ve pequeña: la textura tendrá poco detalle.');
+  if (picked.some((p) => p.severalFaces)) w.push('Hay más de una cara en algunos fotogramas: se usó la más grande.');
   return partial ? 'partial' : 'success';
 }
-
 function whyNoFace(c) {
-  if (c.no_face >= c.analyzed * 0.8) return 'No se detectó ningún rostro en el video. Comprueba que la cara se ve de frente y con luz suficiente.';
+  if (c.no_face >= c.analyzed * 0.8) return 'No se detectó ningún rostro. Comprueba que la cara se ve de frente y con luz suficiente.';
   if (c.too_small) return 'La cara se ve demasiado pequeña. Graba más de cerca, con la cara ocupando al menos un tercio del alto.';
   return 'No quedó ningún fotograma útil: todos salen borrosos o sin rostro. Graba con más luz y mueve la cabeza más despacio.';
 }
@@ -421,10 +480,10 @@ function setProgress(p, text) {
   if (pct % 25 === 0 && state.spoken !== pct) { state.spoken = pct; $('progress-sr').textContent = `${pct} %. ${text || ''}`; }
 }
 
-function updateStart() { $('start').disabled = !(state.video && !state.job && $('c-own').checked && $('c-use').checked); }
+function updateStart() { $('start').disabled = !(state.videos.length && !state.job && !state.reading && $('c-own').checked && $('c-use').checked); }
 
 async function start() {
-  if (!state.video || state.job) return;
+  if (!state.videos.length || state.job || state.reading) return;
   const job = new AbortController();
   state.job = job;
   const { signal } = job;
@@ -432,59 +491,85 @@ async function start() {
   const t0 = performance.now();
   clearResult();
   $('run-idle').hidden = true; $('run-active').hidden = false; $('run-msg').hidden = true; $('fail-actions').hidden = true;
-  document.querySelector('.run-consent').disabled = true; $('video-input').disabled = true;
+  document.querySelector('.run-consent').disabled = true; $('video-input').disabled = true; $('video-list').classList.add('locked');
   video.pause(); video.controls = false;
   setProgress(0, 'Preparando…');
   await lockScreen();
   try {
     await ready;
     const canonical = await loadCanonical();
-    if (video.readyState < 2) await waitEvent(video, 'loadeddata', { timeout: 10000, signal }).catch((e) => { if (signal.aborted) throw e; });
+    // 1. Cada video por separado: analizar, elegir y releer sus mejores fotogramas.
+    const total = state.videos.length; const picked = [];
+    for (let v = 0; v < total; v++) {
+      const row = report.videos[v]; const prefix = total > 1 ? `Video ${v + 1} de ${total}` : 'Analizando el video';
+      const step = (p, t) => setProgress(0.6 * (v + p) / total, `${prefix}: ${t}`);
+      try {
+        await openVideo(state.videos[v], signal);
+        const frames = await analyze(ANALYZED[total - 1], signal, (p, t) => step(0.75 * p, t));
+        const sel = selectFrames(frames, canonical, { maxGeometry: GEOMETRY[total - 1], maxTexture: TEXTURE[total - 1] });
+        const c = sel.counts;
+        report.frames_analyzed += c.analyzed;
+        row.frames_analyzed = c.analyzed;
+        row.frames_discarded = { no_face: c.no_face, blurry: c.blurry, duplicate: c.duplicate, too_small: c.too_small };
+        if (!sel.main) throw codedError('NO_FACE', whyNoFace(c));
+        const views = await readSelected(sel, signal, (p, t) => step(0.75 + 0.25 * p, t));
+        Object.assign(row, { used: true, frames_used: views.length, segment: { start_s: round(sel.segment.start), end_s: round(sel.segment.end) }, yaw_range_deg: round(sel.yawSpan, 1), pitch_range_deg: round(sel.pitchSpan, 1) });
+        picked.push({ index: v, sel, views, severalFaces: frames.some((f) => f.faces > 1), faceHeight: (views[0].box[3] - views[0].box[1]) * views[0].H });
+      } catch (e) {
+        if (signal.aborted || total === 1 || (e.code !== 'NO_FACE' && e.code !== 'VIDEO')) throw e;
+        row.reason = friendly(e); // un video malo no impide usar los demás
+      }
+    }
+    if (!picked.length) throw codedError('NO_FACE', total > 1 ? `Ninguno de los videos sirvió. ${report.videos.map((r) => `Video ${r.video}: ${r.reason}`).join(' ')}` : report.videos[0].reason);
 
-    const frames = await analyze(signal, (p, t) => setProgress(0.6 * p, t));
-    const sel = selectFrames(frames, canonical);
-    sel.counts.severalFaces = frames.filter((f) => f.faces > 1).length;
-    const c = sel.counts;
-    report.frames_analyzed = c.analyzed;
-    report.frames_discarded = { no_face: c.no_face, blurry: c.blurry, duplicate: c.duplicate, too_small: c.too_small };
-    if (!sel.main) throw codedError('NO_FACE', whyNoFace(c));
-
-    const views = await readSelected(sel, signal, (p, t) => setProgress(0.6 + 0.2 * p, t));
-    const main = views[0];
+    // 2. Los videos más nítidos y con la cara más grande pesan más; el mejor de frente es el principal.
+    const sharpest = Math.max(...picked.map((p) => p.sel.main.sharp)); const tallest = Math.max(...picked.map((p) => p.faceHeight));
+    for (const p of picked) {
+      p.grade = clamp(Math.sqrt(p.sel.main.sharp / sharpest) * Math.sqrt(p.faceHeight / tallest), 0.3, 1);
+      p.front = p.grade * p.sel.main.quality * Math.exp(-((p.sel.main.yaw / 12) ** 2) - ((p.sel.main.pitch / 18) ** 2)) * Math.exp(-12 * coveredShare(p.views[0], canonical));
+      for (const v of p.views) { v.video = p.index; v.quality *= p.grade; }
+    }
+    picked.sort((a, b) => b.front - a.front);
+    const views = picked.flatMap((p) => p.views);
+    const main = views[0]; const source = state.videos[main.video];
     const [bx0, by0, bx1, by1] = main.box;
-    const sx = state.video.width; const sy = state.video.height;
-    report.segment = { start_s: round(sel.segment.start), end_s: round(sel.segment.end) };
     report.main_frame = {
-      time_s: round(main.t), width: sx, height: sy,
-      face_box: { x: Math.round(bx0 * sx), y: Math.round(by0 * sy), width: Math.round((bx1 - bx0) * sx), height: Math.round((by1 - by0) * sy) },
+      video: main.video + 1, time_s: round(main.t), width: source.width, height: source.height,
+      face_box: { x: Math.round(bx0 * source.width), y: Math.round(by0 * source.height), width: Math.round((bx1 - bx0) * source.width), height: Math.round((by1 - by0) * source.height) },
     };
-    const faceHeight = (by1 - by0) * main.H;
+    const faceHeight = picked[0].faceHeight;
     const textureSize = faceHeight >= 450 ? 2048 : 1024; // más resolución no añadiría detalle
-    const r = await runEngine({ views: views.map(({ t, ...v }) => v), mainIndex: 0, canonical, textureSize }, signal, (p, t) => setProgress(0.8 + 0.16 * p, t));
+    const r = await runEngine({ views: views.map(({ t, ...v }) => v), mainIndex: 0, canonical, textureSize }, signal, (p, t) => setProgress(0.6 + 0.36 * p, t));
     r.faceHeight = faceHeight;
-
     setProgress(0.97, 'Creando los archivos…');
     await sleep(0);
     const { png, flat } = textureCanvases(r.texture);
     const jpeg = await toBlob(flat, 'image/jpeg', 0.93);
-    const glb = buildGlb({ ...r, image: await bytesOf(jpeg), mime: 'image/jpeg' });
+    const bump = reliefCanvas(r.texture.detail);
+    const glb = buildGlb({ ...r, image: await bytesOf(jpeg), mime: 'image/jpeg', relief: await bytesOf(await toBlob(bump, 'image/jpeg', 0.9)), reliefMime: 'image/jpeg' });
     const checked = validateGlb(glb);
     const texturePng = await bytesOf(await toBlob(png, 'image/png'));
     const uvPng = await bytesOf(await toBlob(drawUvMap(canonical), 'image/png'));
     png.width = 0;
 
-    report.status = judge(report, sel, r);
+    report.status = judge(report, picked, r);
     report.frames_used = views.length;
     report.frames_used_texture = r.texture.views;
     report.mesh = { vertices: checked.vertices, triangles: checked.triangles, units: 'm', up_axis: 'Y' };
     report.texture = { width: r.texture.size, height: r.texture.size, coverage: round(r.texture.coverage, 3), occluded_filled: round(r.texture.cleaned, 3) };
-    report.quality = { yaw_range_deg: round(r.yawSpan, 1), pitch_range_deg: round(r.pitchSpan, 1), reprojection_error_pct_of_face: round(r.residual * 100, 2), image_matched_points: r.matched, focal_length_ratio: round(r.focal) };
+    report.quality = { yaw_range_deg: round(r.yawSpan, 1), pitch_range_deg: round(r.pitchSpan, 1), reprojection_error_pct_of_face: round(r.residual * 100, 2), image_matched_points: r.matched, depth_voted_ratio: round(r.voted), focal_length_ratio: round(r.focal) };
+    const m = r.texture.matrix;
+    report.fusion = {
+      videos_used: picked.length, zones: m.zones,
+      visible_by_video: m.videos.map((v) => ({ video: v.video + 1, ratio: v.seen.map((x) => round(x)) })), visible_combined: m.combined.map((x) => round(x)),
+      shape_difference_mm: r.differences.map((d) => ({ videos: [d.a + 1, d.b + 1], median: round(d.mm) })),
+    };
     report.files = ['face_mesh.glb', 'face_texture.png', 'face_uv.png', 'reconstruction.json'];
     report.processing_time_s = round((performance.now() - t0) / 1000, 1);
     const json = new TextEncoder().encode(JSON.stringify(report, null, 2));
     signal.throwIfAborted && signal.throwIfAborted();
     setProgress(1, 'Listo');
-    showResult({ report, mesh: r, flat, files: { 'face_mesh.glb': [glb, 'model/gltf-binary'], 'face_texture.png': [texturePng, 'image/png'], 'face_uv.png': [uvPng, 'image/png'], 'reconstruction.json': [json, 'application/json'] } });
+    showResult({ report, mesh: r, flat, bump, files: { 'face_mesh.glb': [glb, 'model/gltf-binary'], 'face_texture.png': [texturePng, 'image/png'], 'face_uv.png': [uvPng, 'image/png'], 'reconstruction.json': [json, 'application/json'] } });
   } catch (e) {
     if (signal.aborted) {
       showMsg($('run-msg'), 'info', 'Reconstrucción cancelada. Puedes volver a intentarlo cuando quieras.');
@@ -503,7 +588,8 @@ async function start() {
     try { if (wake) await wake.release(); } catch { /* ya liberado */ }
     wake = null;
     video.controls = true;
-    document.querySelector('.run-consent').disabled = false; $('video-input').disabled = false;
+    document.querySelector('.run-consent').disabled = false; $('video-input').disabled = false; $('video-list').classList.remove('locked');
+    renderVideos();
     $('run-idle').hidden = false; $('run-active').hidden = true;
     updateStart();
   }
@@ -521,7 +607,19 @@ function clearResult() {
   $('sec-result').hidden = true;
 }
 
-function showResult({ report, mesh, flat, files }) {
+/** Matriz de fusión: una fila por zona de la cara y una columna por video. */
+function drawMatrix({ zones, visible_by_video: rows, visible_combined: all }) {
+  const cell = (tag, text, v) => { const c = Object.assign(document.createElement(tag), { textContent: text }); if (v !== undefined) c.style.setProperty('--v', v); return c; };
+  const line = (cells) => { const tr = document.createElement('tr'); tr.append(...cells); return tr; };
+  const pct = (v) => `${nf(v * 100, 0)} %`;
+  const head = [cell('th', 'Zona'), ...rows.map((r) => cell('th', `Video ${r.video}`)), cell('th', 'Fusión')];
+  head.forEach((c) => c.setAttribute('scope', 'col'));
+  $('matrix-head').replaceChildren(line(head));
+  $('matrix-body').replaceChildren(...zones.map((z, i) => { const th = cell('th', z); th.setAttribute('scope', 'row'); const total = cell('td', pct(all[i]), all[i]); total.className = 'total'; return line([th, ...rows.map((r) => cell('td', pct(r.ratio[i]), r.ratio[i])), total]); }));
+  $('matrix-box').hidden = rows.length < 2;
+}
+
+function showResult({ report, mesh, flat, bump, files }) {
   const link = (id, blob) => { const u = makeUrl(blob); state.resultUrls.push(u); $(id).href = u; return u; };
   const blobs = Object.fromEntries(Object.entries(files).map(([n, [b, type]]) => [n, new Blob([b], { type })]));
   link('dl-glb', blobs['face_mesh.glb']); link('dl-json', blobs['reconstruction.json']);
@@ -542,16 +640,18 @@ function showResult({ report, mesh, flat, files }) {
     ok ? 'Reconstrucción completa. Los archivos se generaron en tu dispositivo.' : 'Reconstrucción parcial: el modelo se puede usar, con estas limitaciones.', ...report.warnings]);
   fillInfo($('result-info'), [
     ['Estado', ok ? 'Completa (success)' : 'Parcial (partial)'],
+    ['Videos', report.fusion.videos_used > 1 ? `${report.fusion.videos_used} fusionados` : '1 (sin fusión)'],
     ['Fotogramas', `${report.frames_analyzed} analizados · ${report.frames_used} usados`],
     ['Giro de la cabeza', `${nf(report.quality.yaw_range_deg, 0)}° de lado a lado · ${nf(report.quality.pitch_range_deg, 0)}° arriba y abajo`],
     ['Malla', `${nf(report.mesh.vertices, 0)} vértices · ${nf(report.mesh.triangles, 0)} triángulos`],
-    ['Textura', `${report.texture.width}×${report.texture.height} · ${nf(report.texture.coverage * 100, 0)} % visible en el video`],
+    ['Textura', `${report.texture.width}×${report.texture.height} · ${nf(report.texture.coverage * 100, 0)} % visible en los videos`],
     ['Tiempo de proceso', `${nf(report.processing_time_s, 0)} s`],
   ]);
+  drawMatrix(report.fusion);
   $('sec-result').hidden = false;
   const viewer = new FaceViewer($('viewer'));
   let shown = false;
-  try { shown = viewer.load({ ...mesh, image: flat }); } catch (e) { console.warn('[Rostro 3D] Visor no disponible:', e); }
+  try { shown = viewer.load({ ...mesh, image: flat, reliefImage: bump }); } catch (e) { console.warn('[Rostro 3D] Visor no disponible:', e); }
   state.viewer = viewer;
   $('viewer').closest('figure').hidden = !shown; document.querySelector('.viewer-actions').hidden = !shown;
   $('view-relief').setAttribute('aria-pressed', 'false');
@@ -561,12 +661,12 @@ function showResult({ report, mesh, flat, files }) {
 
 /* =================================================================== eventos */
 
-$('video-input').addEventListener('change', (e) => handleVideo(e.target.files[0]));
+$('video-input').addEventListener('change', (e) => handleVideos(e.target.files));
 const drop = document.querySelector('label[for="video-input"]');
 for (const t of ['dragover', 'drop']) window.addEventListener(t, (e) => e.preventDefault());
 drop.addEventListener('dragover', () => drop.classList.add('dragover'));
 drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
-drop.addEventListener('drop', (e) => { drop.classList.remove('dragover'); handleVideo(e.dataTransfer.files[0]); });
+drop.addEventListener('drop', (e) => { drop.classList.remove('dragover'); handleVideos(e.dataTransfer.files); });
 for (const c of ['c-own', 'c-use']) $(c).addEventListener('change', updateStart);
 $('start').addEventListener('click', start);
 $('cancel').addEventListener('click', () => state.job && state.job.abort(new DOMException('Cancelado', 'AbortError')));
@@ -578,10 +678,10 @@ $('view-relief').addEventListener('click', (e) => {
 });
 $('restart').addEventListener('click', () => {
   clearResult();
-  if (state.video) freeUrl(state.video.url);
-  state.video = null;
-  video.removeAttribute('src'); video.load();
-  $('video-preview').hidden = true; $('sec-run').hidden = true; $('video-msg').hidden = true;
+  for (const v of state.videos.splice(0)) freeUrl(v.url);
+  for (const c of ['c-own', 'c-use']) $(c).checked = false;
+  $('run-msg').hidden = true; $('fail-actions').hidden = true;
+  showVideo(null); renderVideos();
   window.scrollTo({ top: 0 });
   $('h-video').focus({ preventScroll: true });
 });

@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="description" content="Reconstruye en 3D el rostro de un video corto, en tu propio dispositivo: malla GLB, textura y mapa UV.">
+  <meta name="description" content="Fusiona varios videos cortos de un rostro en un modelo 3D, en tu propio dispositivo: malla GLB, textura y mapa UV.">
   <meta name="theme-color" content="#0e7490">
   <meta name="color-scheme" content="light dark">
   <title>Rostro 3D · FaceOverlay</title>
@@ -40,25 +40,27 @@
 
     <!-- 1. VIDEO -->
     <section id="sec-video" class="step card" aria-labelledby="h-video">
-      <h2 id="h-video" tabindex="-1">1. Elige el video del rostro</h2>
-      <p class="hint">Un video de alrededor de <strong>1 minuto</strong> con una sola cara. Cuanto más gire la cabeza, mejor se calcula la profundidad.</p>
+      <h2 id="h-video" tabindex="-1">1. Elige los videos del rostro</h2>
+      <p class="hint"><strong>2 videos o más</strong> (hasta 4) de la <strong>misma persona</strong>, de alrededor de 1 minuto cada uno. Sus resultados se superponen: lo que un video no muestra bien se toma de otro.</p>
       <details class="tips">
         <summary>Cómo grabarlo para que salga bien</summary>
         <ul>
-          <li>Gira la cabeza <strong>despacio</strong> de un lado al otro, hasta ver media cara, y después un poco arriba y abajo.</li>
+          <li><strong>Video 1:</strong> gira la cabeza <strong>despacio</strong> de un lado al otro, hasta ver media cara.</li>
+          <li><strong>Video 2:</strong> sube y baja la cabeza, girando también un poco. Mejor con otra luz o en otro lugar: así se descartan brillos y sombras.</li>
+          <li>Grabar dos veces el mismo movimiento ayuda poco. Busca que cada video muestre algo distinto.</li>
           <li>Boca cerrada y expresión neutra. No hables.</li>
           <li>Luz suave y de frente, sin sombras fuertes. Pelo recogido y sin gafas.</li>
           <li>La cara debe ocupar al menos un tercio del alto de la imagen y no salirse del cuadro.</li>
         </ul>
       </details>
-      <input id="video-input" class="file-input" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov">
-      <label for="video-input" class="file-label">
-        <span class="btn btn-primary btn-block">Elegir video</span>
-        <span class="file-meta">MP4 o MOV (también WebM) · de 3 s a 3 min</span>
+      <input id="video-input" class="file-input" type="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov" multiple>
+      <label id="video-pick" for="video-input" class="file-label">
+        <span id="pick-label" class="btn btn-primary btn-block">Elegir videos</span>
+        <span class="file-meta">MP4 o MOV (también WebM) · de 3 s a 3 min cada uno</span>
       </label>
       <div id="video-preview" class="video-preview" hidden>
+        <ul id="video-list" class="video-list" aria-label="Videos elegidos"></ul>
         <video id="video-el" controls playsinline muted preload="metadata" aria-label="Vista previa del video elegido"></video>
-        <dl id="video-info" class="info-list"></dl>
       </div>
       <div id="video-msg" class="msg" role="status" aria-live="polite" hidden></div>
     </section>
@@ -69,7 +71,7 @@
       <div class="msg msg-warn" role="note"><strong>El rostro es un dato biométrico.</strong> Un modelo 3D con textura permite reconocer a la persona. Guárdalo con cuidado y no lo compartas sin permiso.</div>
       <fieldset class="consent run-consent">
         <legend class="visually-hidden">Confirmaciones obligatorias</legend>
-        <label class="check"><input type="checkbox" id="c-own" required><span>El rostro es <strong>mío</strong> o la persona me dio su <strong>consentimiento explícito</strong> para crear un modelo 3D de su cara.</span></label>
+        <label class="check"><input type="checkbox" id="c-own" required><span>En todos los videos aparece la misma persona, y el rostro es <strong>mío</strong> o la persona me dio su <strong>consentimiento explícito</strong> para crear un modelo 3D de su cara.</span></label>
         <label class="check"><input type="checkbox" id="c-use" required><span>No lo usaré para suplantar a nadie, engañar, acosar ni superar un reconocimiento facial.</span></label>
       </fieldset>
       <div id="run-idle" class="actions"><button id="start" class="btn btn-primary" type="button" disabled>Reconstruir en 3D</button></div>
@@ -100,6 +102,11 @@
         <button id="view-front" class="btn btn-small" type="button">Ver de frente</button>
         <button id="view-relief" class="btn btn-small" type="button" aria-pressed="false">Ver solo el relieve</button>
       </div>
+      <div id="matrix-box" hidden>
+        <h3 id="h-matrix">Matriz de fusión</h3>
+        <p class="hint">Cuánto de cada zona se ve bien y sin tapar en cada video, y al superponerlos todos. «Izquierda» y «derecha» son las de la imagen.</p>
+        <table class="fusion-matrix" aria-labelledby="h-matrix"><thead id="matrix-head"></thead><tbody id="matrix-body"></tbody></table>
+      </div>
       <div class="preview-grid">
         <figure><img id="img-texture" alt="Textura del rostro desplegada"><figcaption>face_texture.png</figcaption></figure>
         <figure><img id="img-uv" alt="Mapa UV del rostro con ojos, cejas, nariz y boca marcados"><figcaption>face_uv.png</figcaption></figure>
@@ -116,13 +123,15 @@
         <a id="dl-uv" class="btn btn-small" href="#" download="face_uv.png">face_uv.png</a>
         <a id="dl-json" class="btn btn-small" href="#" download="reconstruction.json">reconstruction.json</a>
       </div>
-      <div class="actions"><button id="restart" class="btn" type="button">Usar otro video</button></div>
+      <div class="actions"><button id="restart" class="btn" type="button">Empezar con otros videos</button></div>
     </section>
 
     <details class="card about">
       <summary>Qué puede y qué no puede hacer</summary>
       <ul>
-        <li>Calcula la forma con 468 puntos de la cara vistos desde varios ángulos. Capta las proporciones de ojos, nariz, boca, pómulos y contorno; <strong>no</strong> capta arrugas, poros ni orejas. No sirve para medir.</li>
+        <li>Calcula la forma con 468 puntos de la cara y la afina comparando la piel entre fotogramas. Capta las proporciones de ojos, nariz, boca, pómulos y contorno; <strong>no</strong> mide arrugas, poros ni orejas. No sirve para medir.</li>
+        <li>El relieve fino de la piel (cejas, pliegues, textura) se <strong>estima</strong> a partir de la imagen para que se vea más real. No es una medida. «Ver solo el relieve» lo quita y muestra la forma calculada.</li>
+        <li>No comprueba la identidad: si mezclas videos de personas distintas, saldrá una cara que no es de ninguna.</li>
         <li>No incluye pelo, cuello ni la parte de atrás de la cabeza.</li>
         <li>Si la cabeza casi no gira, la profundidad se estima a partir de una cara promedio y el resultado se marca como <em>parcial</em>.</li>
         <li>Todo se calcula en tu dispositivo. Los archivos solo existen en la memoria de esta pestaña hasta que los descargas.</li>

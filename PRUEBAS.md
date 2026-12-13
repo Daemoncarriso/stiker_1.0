@@ -55,7 +55,7 @@ Antes de empezar:
 
 | # | Prueba | Pasos | Resultado esperado |
 |---|---|---|---|
-| R1 | **Pruebas automáticas** | Abrir `pruebas-3d.html` → Ejecutar pruebas. | «Las 7 pruebas pasan.» |
+| R1 | **Pruebas automáticas** | Abrir `pruebas-3d.html` → Ejecutar pruebas. | «Las 9 pruebas pasan.» |
 | R2 | **Video de 1 min girando la cabeza** | `rostro3d.html` → elegir el video → 2 confirmaciones → Reconstruir. | Modelo reconocible con ojos, nariz, boca y contorno en su sitio. Textura sin fondo ni ropa. `status: success`. |
 | R3 | **Archivos** | Descargar `salida_3d.zip` y elegirlo en `pruebas-3d.html`. | «Las 5 pruebas pasan.» |
 | R4 | **Abrir en Blender** u otro visor GLB | Importar `face_mesh.glb`. | Se ve la cara con su textura, derecha y mirando al frente. |
@@ -63,6 +63,11 @@ Antes de empezar:
 | R6 | **Sin rostro / borroso / muy corto** | Un video de cada tipo. | Sin rostro: `failed`, con el motivo y el informe descargable. Borroso: `partial`, con aviso. Menos de 3 s: no se acepta. |
 | R7 | **Cancelar** | Cancelar durante el análisis y durante el cálculo. | «Reconstrucción cancelada…» y se puede repetir enseguida. |
 | R8 | **Sin conexión** | Modo avión tras una visita completa. | Funciona igual. |
+| R9 | **Fusión de 2 videos** | Elegir dos videos distintos de la misma persona → 2 confirmaciones → Fusionar 2 videos en 3D. | `success`. Aparece la matriz de fusión y la columna «Fusión» no es menor que la de ningún video. |
+| R10 | **Zona tapada en un solo video** | Un video con pelo sobre un ojo y otro sin él. | El ojo sale limpio en el modelo. |
+| R11 | **Un video malo entre buenos** | Añadir uno sin rostro, uno dañado, uno de menos de 3 s y uno repetido. | El dañado, el corto y el repetido no se añaden, con el motivo. El que no tiene rostro se omite y el resultado es `partial`. |
+| R12 | **Más de 4 videos** | Elegir 5. | Se añaden 4 y se avisa. |
+| R13 | **Personas distintas** | Un video de cada persona. | Suele avisar de que las formas se diferencian. No es una comprobación de identidad. |
 
 ## 2. Privacidad (obligatoria en cada navegador)
 
@@ -102,4 +107,5 @@ Repite al menos las pruebas 1, 2, 4, 5, 7, 8, 15 y P1 en cada uno:
 | 2026-12-11 | Chromium 156 de escritorio | 4, 22, 26 | Correcto | Versión 1.2.3. Análisis a 15 instantes/s: mismos 17 puntos críticos, 29–30 keyframes y desviación máx. 5,2–5,9 px (antes 31 y 5,9 px); los keyframes siguen alineados con la cara. Tiempo en este equipo: modo principal 22 s, igual que antes (fase 1 ≈ 10–11 s y fase 2 ≈ 10,5 s; al acelerar, el navegador perdía cuadros y recuperarlos costaba lo mismo que se ganaba). Modo compatible: 19 s (antes 23 s). |
 | 2026-12-11 | Chromium 156 de escritorio | 4, 9, 20, 22, 27, 28, 29 | Correcto | Versión 1.3.0 (lectura directa). MP4 H.264 de 10 s: 11–12 s (antes 22 s), mismos 17 puntos críticos y 29 keyframes; 300 cuadros y AAC copiado; el cuadro de salida coincide en tiempo con el original (comparado con ffmpeg). MP4 de 1 min: 54 s. HEVC (hvc1): directa, 8 s. Vertical con rotación 90°: sale derecho, igual que ffmpeg. WebM: reproduciendo, 23 s. Fallo simulado del decodificador: terminó reproduciendo y avisó. Sin codificador H.264 (`?noenc`): análisis directo y grabación en tiempo real, 16 s. Video sin cara: correcto. |
 | 2026-12-12 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | R1, R2, R3, R5, R6, R7, R8, 4 | Correcto | Versión 1.4.0 (Rostro 3D). Con una cabeza **sintética** de forma conocida en video: distancia mediana de 0,9 mm a la superficie real (1,9 mm una cara promedio sin ajustar; 95 % de los puntos a menos de 2,7 mm). Video de 1 min: 28 s. También con video vertical girado y sin Web Worker. La app principal da lo mismo que la 1.3.0 (17 puntos críticos, 29 keyframes, 12 s). |
-| | Rostro 3D con el video de una persona real, en un teléfono | R2, R4 | **Pendiente** | Tampoco se ha abierto el GLB en Blender; solo se comprobó su estructura. |
+| 2026-12-12 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | R1, R3, R7, R8, R9, R10, R11, R12, R13, 4 | Correcto | Versión 1.5.0 (fusión de videos). Cabeza **sintética** de forma conocida, distancia a la superficie real. Dos videos completos: mediana 0,48 mm y 95 % a menos de 1,74 mm (uno solo: 0,56 y 1,92), 26 s. Dos videos que muestran un lado cada uno: 95 % a menos de 2,58 mm (por separado: 3,19 y 2,98). En un par casi sin giro la fusión queda igual que el mejor video, no lo supera. Cuatro videos: 36 s. También sin Web Worker y sin conexión. |
+| | Rostro 3D con videos de una persona real, en un teléfono | R2, R4, R9 | **Pendiente** | Tampoco se ha abierto el GLB en Blender; solo se comprobó su estructura. |

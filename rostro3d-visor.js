@@ -6,24 +6,32 @@
  */
 
 const VS = `
-attribute vec3 p; attribute vec3 n; attribute vec2 u;
+attribute vec3 p; attribute vec3 n; attribute vec2 u; attribute vec4 t;
 uniform mat3 R; uniform float zoom; uniform vec2 aspect;
-varying vec3 vn; varying vec2 vu;
+varying vec3 vn; varying vec2 vu; varying vec3 vt; varying vec3 vb; varying vec3 vq;
 void main() {
   vec3 q = R * p;
-  vn = R * n; vu = u;
+  vn = R * n; vt = R * t.xyz; vb = cross(vn, vt) * t.w; vu = u; vq = q;
   float w = 1.0 - q.z / 4.5;
   gl_Position = vec4(q.xy * zoom * aspect, -q.z * 0.2 * w, w);
 }`;
 
+// Piel: luz principal envolvente (la sombra no es negra), relleno frío, contraluz suave y brillo.
 const FS = `
 precision mediump float;
-varying vec3 vn; varying vec2 vu;
-uniform sampler2D tex; uniform float relief;
+varying vec3 vn; varying vec2 vu; varying vec3 vt; varying vec3 vb; varying vec3 vq;
+uniform sampler2D tex; uniform sampler2D bump; uniform float relief;
 void main() {
   vec3 n = normalize(gl_FrontFacing ? vn : -vn);
-  float d = 0.28 + 0.62 * max(dot(n, normalize(vec3(-0.45, 0.55, 0.7))), 0.0) + 0.18 * max(dot(n, normalize(vec3(0.8, -0.1, 0.4))), 0.0);
-  vec3 c = mix(texture2D(tex, vu).rgb, vec3(0.80, 0.78, 0.75) * d, relief);
+  vec3 key = normalize(vec3(-0.45, 0.55, 0.7));
+  float d = 0.28 + 0.62 * max(dot(n, key), 0.0) + 0.18 * max(dot(n, normalize(vec3(0.8, -0.1, 0.4))), 0.0);
+  vec3 m = texture2D(bump, vu).xyz * 2.0 - 1.0;
+  vec3 s = normalize(vt * m.x + vb * m.y + n * m.z);
+  vec3 v = normalize(vec3(0.0, 0.0, 4.5) - vq);
+  float wrap = max((dot(s, key) + 0.45) / 1.45, 0.0);
+  vec3 light = vec3(0.50, 0.50, 0.53) + vec3(0.62, 0.58, 0.54) * wrap + vec3(0.07, 0.08, 0.10) * max(dot(s, normalize(vec3(0.8, 0.0, 0.5))), 0.0);
+  float spec = pow(max(dot(s, normalize(key + v)), 0.0), 22.0) * 0.10 + pow(1.0 - max(dot(s, v), 0.0), 4.0) * 0.05;
+  vec3 c = mix(texture2D(tex, vu).rgb * light + spec, vec3(0.80, 0.78, 0.75) * d, relief);
   gl_FragColor = vec4(gl_FrontFacing ? c : c * 0.35, 1.0);
 }`;
 
@@ -71,7 +79,7 @@ export class FaceViewer {
   setZoom(z) { this.zoom = Math.max(0.5, Math.min(4, z)); }
 
   /** Carga la malla. Devuelve false si el navegador no tiene WebGL. */
-  load({ positions, normals, uvs, faces, image }) {
+  load({ positions, normals, tangents, uvs, faces, image, reliefImage }) {
     const gl = this.canvas.getContext('webgl', { antialias: true, alpha: true, preserveDrawingBuffer: false });
     if (!gl) return false;
     this.gl = gl;
@@ -90,19 +98,24 @@ export class FaceViewer {
     positions.forEach((v, i) => { lo[i % 3] = Math.min(lo[i % 3], v); hi[i % 3] = Math.max(hi[i % 3], v); });
     const k = 2 / Math.max(hi[0] - lo[0], hi[1] - lo[1]);
     const P = Float32Array.from(positions, (v, i) => (v - (lo[i % 3] + hi[i % 3]) / 2) * k);
-    for (const [name, data, size] of [['p', P, 3], ['n', normals, 3], ['u', uvs, 2]]) {
+    for (const [name, data, size] of [['p', P, 3], ['n', normals, 3], ['u', uvs, 2], ['t', tangents, 4]]) {
       const loc = gl.getAttribLocation(pr, name);
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
     }
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint16Array.from(faces), gl.STATIC_DRAW);
     this.count = faces.length;
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    this.loc = Object.fromEntries(['R', 'zoom', 'aspect', 'relief'].map((n) => [n, gl.getUniformLocation(pr, n)]));
+    const soft = gl.getExtension('EXT_texture_filter_anisotropic'); // más nitidez en las mejillas vistas de lado
+    [['tex', image], ['bump', reliefImage]].forEach(([name, img], unit) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, img);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (soft) gl.texParameterf(gl.TEXTURE_2D, soft.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(soft.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+      gl.uniform1i(gl.getUniformLocation(pr, name), unit);
+    });    this.loc = Object.fromEntries(['R', 'zoom', 'aspect', 'relief'].map((n) => [n, gl.getUniformLocation(pr, n)]));
     gl.enable(gl.DEPTH_TEST);
     const t0 = performance.now();
     const spin = (t) => {

@@ -42,8 +42,8 @@ function knownFace(canonical) {
   return X;
 }
 
-/** Cámara virtual: proyecta los puntos y pinta la cara con manchas suaves de tono de piel. */
-function syntheticView(X, canonical, yawDeg, pitchDeg, W = 720, H = 960) {
+/** Cámara virtual: proyecta los puntos y pinta la cara con manchas suaves de tono de piel. Con cover, un mechón oscuro tapa un ojo. */
+function syntheticView(X, canonical, yawDeg, pitchDeg, { cover = false, video = 0 } = {}, W = 720, H = 960) {
   const a = yawDeg * Math.PI / 180; const b = pitchDeg * Math.PI / 180;
   const f = 1.2 * H; const lm = new Float32Array(478 * 3); const Z = new Float64Array(N_LM);
   for (let i = 0; i < N_LM; i++) {
@@ -63,12 +63,13 @@ function syntheticView(X, canonical, yawDeg, pitchDeg, W = 720, H = 960) {
     ctx.fillStyle = ctx.strokeStyle = `rgb(${206 + tone},${158 + tone},${134 + tone})`;
     ctx.beginPath(); ctx.moveTo(...P(F[t * 3])); ctx.lineTo(...P(F[t * 3 + 1])); ctx.lineTo(...P(F[t * 3 + 2])); ctx.closePath(); ctx.fill(); ctx.stroke();
   }
+  if (cover) { const [x, y] = P(386); ctx.fillStyle = '#1c120c'; ctx.beginPath(); ctx.ellipse(x, y - 20, 42, 70, 0, 0, 7); ctx.fill(); }
   const data = ctx.getImageData(0, 0, W, H).data;
   const gray = new Float32Array(W * H);
   for (let i = 0; i < gray.length; i++) gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
   let box = [1, 1, 0, 0];
   for (let i = 0; i < N_LM; i++) box = [Math.min(box[0], lm[i * 3]), Math.min(box[1], lm[i * 3 + 1]), Math.max(box[2], lm[i * 3]), Math.max(box[3], lm[i * 3 + 1])];
-  return { lm, W, H, box, quality: 1, crop: { x: 0, y: 0, w: W, h: H, scale: 1, data }, gray: { x: 0, y: 0, w: W, h: H, scale: 1, data: gray } };
+  return { video, lm, W, H, box, quality: 1, crop: { x: 0, y: 0, w: W, h: H, scale: 1, data }, gray: { x: 0, y: 0, w: W, h: H, scale: 1, data: gray } };
 }
 
 function errorMm(A, B) {
@@ -78,7 +79,8 @@ function errorMm(A, B) {
 }
 
 async function engineTests() {
-  let canonical; let truth; let r; let glb;
+  let canonical; let truth; let r; let glb; let fused;
+  const bright = (t, i) => { const [x, y] = [0, 1].map((c) => Math.floor(canonical.uvs[i * 2 + c] * t.size)); const p = (y * t.size + x) * 4; return (t.data[p] + t.data[p + 1] + t.data[p + 2]) / 3; };
   return runTests('engine', [
     ['El modelo local contiene la malla de la cara', async () => {
       const res = await fetch('./models/face_landmarker.task'); assert(res.ok, 'no se encontró models/face_landmarker.task');
@@ -93,12 +95,29 @@ async function engineTests() {
       assert(err < 2, `el error es de ${err.toFixed(2)} mm (máximo admitido: 2)`);
       return `error mediano de ${err.toFixed(2)} mm, giro de ${r.yawSpan.toFixed(0)}°`;
     }],
+    ['Fusiona dos videos que muestran lados distintos', async () => {
+      // El video 1 solo ve un lado y tiene un ojo tapado; el 2 ve el otro lado, sin tapar.
+      const one = [[-12, 0], [-34, 0], [-28, 5], [-20, -5], [-4, 4]].map(([y, p]) => syntheticView(truth, canonical, y, p, { video: 0, cover: true }));
+      const two = [[4, 0], [34, 0], [28, 5], [20, -5], [12, 4]].map(([y, p]) => syntheticView(truth, canonical, y, p, { video: 1 }));
+      fused = reconstruct({ views: [...two, ...one], mainIndex: 0, canonical, textureSize: 1024 });
+      const err = errorMm(fused.control, truth); const m = fused.texture.matrix;
+      assert(err < 2, `el error es de ${err.toFixed(2)} mm (máximo admitido: 2)`);
+      assert(m.videos.length === 2, 'la matriz no tiene una fila por video');
+      m.combined.forEach((v, z) => assert(v >= Math.max(...m.videos.map((x) => x.seen[z])) - 1e-9, `${m.zones[z]}: la fusión cubre menos que un video`));
+      const cheeks = [3, 4].map((z) => m.combined[z]); assert(Math.min(...cheeks) > 0.7, 'falta una mejilla');
+      return `error mediano de ${err.toFixed(2)} mm, mejillas al ${cheeks.map((c) => Math.round(c * 100)).join(' y ')} %`;
+    }],
+    ['Lo que un video tapa se toma del otro', async () => {
+      const eye = bright(fused.texture, 386); const other = bright(fused.texture, 159);
+      assert(eye > 0.75 * other, `el ojo tapado quedó oscuro (${Math.round(eye)} frente a ${Math.round(other)})`);
+    }],
     ['face_mesh.glb se crea y es válido', async () => {
       const c = document.createElement('canvas'); c.width = c.height = r.texture.size;
       c.getContext('2d').putImageData(new ImageData(r.texture.data, r.texture.size, r.texture.size), 0, 0);
       const blob = await new Promise((ok) => c.toBlob(ok, 'image/png'));
-      glb = buildGlb({ ...r, image: new Uint8Array(await blob.arrayBuffer()), mime: 'image/png' });
-      const g = validateGlb(glb);
+      const image = new Uint8Array(await blob.arrayBuffer());
+      glb = buildGlb({ ...r, image, mime: 'image/png', relief: image });
+      const g = validateGlb(glb); assert(g.relief, 'falta el relieve fino');
       assert(g.vertices > N_LM && g.triangles > 898, 'la malla no está densificada');
       return `${g.vertices} vértices, ${g.triangles} triángulos`;
     }],
@@ -153,9 +172,10 @@ async function zipTests(file) {
     ['reconstruction.json está completo', async () => {
       report = JSON.parse(new TextDecoder().decode(need('reconstruction.json')));
       assert(STATUS.includes(report.status), `estado desconocido: ${report.status}`);
-      for (const k of ['frames_analyzed', 'frames_used', 'main_frame', 'mesh', 'error']) assert(k in report, `falta el campo ${k}`);
+      for (const k of ['videos', 'frames_analyzed', 'frames_used', 'main_frame', 'fusion', 'mesh', 'error']) assert(k in report, `falta el campo ${k}`);
       assert(report.frames_used > 0 && report.frames_used <= report.frames_analyzed, 'el número de fotogramas no cuadra');
-      return report.status;
+      assert(report.fusion.videos_used === report.videos.filter((v) => v.used).length, 'el número de videos fusionados no cuadra');
+      return `${report.status}, ${report.fusion.videos_used} video(s)`;
     }],
     ['face_mesh.glb es válido y coincide con el informe', async () => {
       const g = validateGlb(need('face_mesh.glb'));

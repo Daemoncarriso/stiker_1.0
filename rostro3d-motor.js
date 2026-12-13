@@ -14,6 +14,9 @@
  *      tiene agujeros y solo cubre la cara.
  *   4. La textura se proyecta desde varios fotogramas, con control de visibilidad, igualación de
  *      luz y descarte de pelo y fondo.
+ *   5. Con dos o más videos de la misma persona, cada uno se resuelve por separado y los modelos
+ *      se superponen con una matriz de fusión (fuseVideos): en cada punto manda el video que
+ *      mejor lo vio. Después, los fotogramas de todos votan la profundidad final (voteDepth).
  *
  * Ejes del modelo: centímetros, +X a la derecha de la imagen, +Y arriba, +Z hacia quien mira.
  * Ejes de cámara: +X derecha, +Y abajo, +Z hacia delante.
@@ -175,6 +178,32 @@ export function vertexNormals(X, F) {
     N[i] /= l; N[i + 1] /= l; N[i + 2] /= l;
   }
   return N;
+}
+
+/** Tangentes (xyz + signo) que siguen la dirección +U del mapa, como pide glTF para el relieve. */
+export function vertexTangents(X, N, U, F) {
+  const n = X.length / 3; const T = new Float64Array(n * 3); const B = new Float64Array(n * 3);
+  for (let i = 0; i < F.length; i += 3) {
+    const [a, b, c] = [F[i], F[i + 1], F[i + 2]];
+    const u1 = U[b * 2] - U[a * 2]; const v1 = U[b * 2 + 1] - U[a * 2 + 1]; const u2 = U[c * 2] - U[a * 2]; const v2 = U[c * 2 + 1] - U[a * 2 + 1];
+    const det = u1 * v2 - u2 * v1; if (Math.abs(det) < 1e-12) continue;
+    for (let k = 0; k < 3; k++) {
+      const p = X[b * 3 + k] - X[a * 3 + k]; const q = X[c * 3 + k] - X[a * 3 + k]; const s = Math.sign(det);
+      const t = s * (p * v2 - q * v1); const w = -s * (q * u1 - p * u2); // w: hacia arriba de la imagen (−V)
+      for (const i2 of [a, b, c]) { T[i2 * 3 + k] += t; B[i2 * 3 + k] += w; }
+    }
+  }
+  const out = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const m = [N[i * 3], N[i * 3 + 1], N[i * 3 + 2]]; let t = [T[i * 3], T[i * 3 + 1], T[i * 3 + 2]];
+    const d = m[0] * t[0] + m[1] * t[1] + m[2] * t[2]; t = t.map((v, k) => v - d * m[k]);
+    let l = Math.hypot(...t);
+    if (!(l > 1e-9)) { t = Math.abs(m[0]) < 0.9 ? [1 - m[0] * m[0], -m[0] * m[1], -m[0] * m[2]] : [-m[1] * m[0], 1 - m[1] * m[1], -m[1] * m[2]]; l = Math.hypot(...t); }
+    t = t.map((v) => v / l);
+    const c = [m[1] * t[2] - m[2] * t[1], m[2] * t[0] - m[0] * t[2], m[0] * t[1] - m[1] * t[0]];
+    out.set([...t, c[0] * B[i * 3] + c[1] * B[i * 3 + 1] + c[2] * B[i * 3 + 2] < 0 ? -1 : 1], i * 4);
+  }
+  return out;
 }
 
 function neighborsOf(F, n) {
@@ -658,7 +687,7 @@ export function solveShape(views, canonical, opts = {}) {
   // peso total de las observaciones se limita.
   const sumQ = views.reduce((a, v) => a + v.quality, 0);
   const share = Math.min(1, 8 / views.length);
-  let residual = 0;
+  let residual = 0; let info = null;
 
   for (let iter = 0; iter < 14; iter++) {
     const N = vertexNormals(X, F);
@@ -696,7 +725,7 @@ export function solveShape(views, canonical, opts = {}) {
         }
       }
     });
-    residual = Math.sqrt(e2 / Math.max(ew, 1e-9));
+    residual = Math.sqrt(e2 / Math.max(ew, 1e-9)); info = A;
     const lp = 1 / SIGMA_PRIOR ** 2; const ls = 1 / SIGMA_SMOOTH ** 2;
     for (let sweep = 0; sweep < 12; sweep++) {
       for (let i = 0; i < n; i++) {
@@ -714,18 +743,24 @@ export function solveShape(views, canonical, opts = {}) {
     }
     // Fija posición, giro y tamaño (una cámara sola no los determina) con la malla canónica.
     const g = similarity(X, X0);
-    const Y = new Float64Array(n * 3);
-    for (let i = 0; i < n; i++) for (let r = 0; r < 3; r++) Y[i * 3 + r] = g.s * (g.R[r * 3] * X[i * 3] + g.R[r * 3 + 1] * X[i * 3 + 1] + g.R[r * 3 + 2] * X[i * 3 + 2]) + g.t[r];
-    X = Y;
-    for (const p of poses) { // la misma cámara, expresada en los ejes ajustados
-      const Rt = [g.R[0], g.R[3], g.R[6], g.R[1], g.R[4], g.R[7], g.R[2], g.R[5], g.R[8]];
-      const R2 = mul3(p.R, Rt);
-      p.t = [0, 1, 2].map((r) => g.s * p.t[r] - (R2[r * 3] * g.t[0] + R2[r * 3 + 1] * g.t[1] + R2[r * 3 + 2] * g.t[2]));
-      p.R = R2;
-    }
+    X = movePoints(X, g);
+    poses.forEach((p, k) => { poses[k] = movePose(p, g); });
   }
   if (!X.every(Number.isFinite)) throw codedError('GEOMETRY', 'El ajuste de la forma 3D no convergió.');
-  return { positions: X, poses, cams, residual, prior };
+  return { positions: X, poses, cams, residual, prior, info };
+}
+
+/** Aplica una semejanza g = { s, R, t } a una lista de puntos. */
+function movePoints(X, g) {
+  const Y = new Float64Array(X.length);
+  for (let i = 0; i < X.length; i += 3) for (let r = 0; r < 3; r++) Y[i + r] = g.s * (g.R[r * 3] * X[i] + g.R[r * 3 + 1] * X[i + 1] + g.R[r * 3 + 2] * X[i + 2]) + g.t[r];
+  return Y;
+}
+
+/** La misma cámara, expresada en los ejes del modelo movido con g. */
+function movePose(p, g) {
+  const R = mul3(p.R, [g.R[0], g.R[3], g.R[6], g.R[1], g.R[4], g.R[7], g.R[2], g.R[5], g.R[8]]);
+  return { R, t: [0, 1, 2].map((r) => g.s * p.t[r] - (R[r * 3] * g.t[0] + R[r * 3 + 1] * g.t[1] + R[r * 3 + 2] * g.t[2])) };
 }
 
 /* =================================================================== correspondencia por imagen */
@@ -881,6 +916,208 @@ export function solveWithImages(views, canonical, onProgress = () => {}) {
   if (current !== views || focal !== DEFAULT_FOCAL) shape = solveShape(current, canonical, { f: focal, start: shape });
   return { ...shape, views: current, matched, focal };
 }
+
+/* =================================================================== fusión de varios videos */
+
+/**
+ * Matriz de fusión. Cada fila es un video y cada columna, un punto de la cara; la celda guarda la
+ * posición 3D que ese video calcula y su matriz de información 3×3: cuánto determinan sus cámaras
+ * ese punto y en qué dirección (un video de perfil fija la profundidad; uno frontal, el ancho).
+ * Las filas se superponen y cada punto se resuelve con (Σ Mᵥ)·x = Σ Mᵥ·xᵥ. Donde un video se
+ * aparta de los demás (un gesto, un mechón de pelo) pierde peso.
+ */
+export function fuseShapes(shapes) {
+  const V = shapes.length;
+  const base = 1 / 0.45 ** 2; // peso mínimo de una celda: el de la referencia de MediaPipe
+  let moved = shapes.map((s) => Float64Array.from(s.positions));
+  const g = shapes.map(() => ({ s: 1, R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] }));
+  const trust = shapes.map(() => new Float64Array(N_LM).fill(1));
+  const X = new Float64Array(N_LM * 3);
+  for (let it = 0; it < 8; it++) {
+    for (let i = 0; i < N_LM; i++) {
+      const M = new Float64Array(9); const b = new Float64Array(3);
+      for (let v = 0; v < V; v++) {
+        const A = shapes[v].info.subarray(i * 9, i * 9 + 9);
+        const RA = mul3(mul3(g[v].R, A), [g[v].R[0], g[v].R[3], g[v].R[6], g[v].R[1], g[v].R[4], g[v].R[7], g[v].R[2], g[v].R[5], g[v].R[8]]);
+        for (let r = 0; r < 3; r++) {
+          for (let c = 0; c < 3; c++) {
+            const m = trust[v][i] * (RA[r * 3 + c] / g[v].s ** 2 + (r === c ? base : 0));
+            M[r * 3 + c] += m; b[r] += m * moved[v][i * 3 + c];
+          }
+        }
+      }
+      const x = solveLinear(M, b, 3);
+      X.set(x || moved[0].subarray(i * 3, i * 3 + 3), i * 3);
+    }
+    for (let v = 0; v < V; v++) {
+      g[v] = similarity(shapes[v].positions, X, trust[v]);
+      moved[v] = movePoints(shapes[v].positions, g[v]);
+      for (let i = 0; i < N_LM; i++) {
+        const d = Math.hypot(moved[v][i * 3] - X[i * 3], moved[v][i * 3 + 1] - X[i * 3 + 1], moved[v][i * 3 + 2] - X[i * 3 + 2]);
+        trust[v][i] = d > 0.2 ? Math.max(0.05, (0.2 / d) ** 2) : 1;
+      }
+    }
+  }
+  return { positions: X, transforms: g, trust };
+}
+
+/** Diferencia mediana de forma (mm) entre dos modelos, sin contar la boca ni los ojos, que gesticulan. */
+export function shapeDistance(A, B) {
+  const moving = new Set([...REGIONS.lipsOuter, ...REGIONS.lipsInner, ...REGIONS.eyeR, ...REGIONS.eyeL]);
+  const w = Float64Array.from({ length: N_LM }, (_, i) => (moving.has(i) ? 0 : 1));
+  const Y = movePoints(A, similarity(A, B, w)); const d = [];
+  for (let i = 0; i < N_LM; i++) if (w[i]) d.push(10 * Math.hypot(Y[i * 3] - B[i * 3], Y[i * 3 + 1] - B[i * 3 + 1], Y[i * 3 + 2] - B[i * 3 + 2]));
+  return median(d);
+}
+
+/**
+ * Votación de profundidad entre todos los fotogramas de todos los videos (estéreo multivista).
+ * El detector acerca los rasgos marcados a una cara promedio. Aquí cada punto de la superficie se
+ * mueve hacia dentro y hacia fuera; a la profundidad correcta, el parche de piel se ve igual desde
+ * todos los ángulos. Cada fila de la matriz de votos es un punto y cada columna, una profundidad;
+ * los videos suman sus votos en la misma matriz. Donde la piel es lisa no hay votos claros y manda
+ * la suavidad con los vecinos.
+ */
+export function voteDepth(views, canonical, shape, passes, movePoses, onProgress = () => {}) {
+  const sub = new Subdivider(canonical.faces, N_LM, 1);
+  const F = sub.faces; const nb = neighborsOf(F, sub.count);
+  const use = views.map((v, k) => k).filter((k) => views[k].gray);
+  const ids = Array.from(new Set(use.map((k) => views[k].video)));
+  let X = Float64Array.from(shape.positions);
+  let poses = shape.poses.slice(); const { cams } = shape;
+  const half = 3; const m = (2 * half + 1) ** 2;
+  let voted = 0;
+  passes.forEach((ps, pi) => {
+    const S = sub.smooth(X); const N = vertexNormals(S, F);
+    const img = new Map(use.map((k) => [k, blurGray(views[k].gray.data, views[k].gray.w, views[k].gray.h, ps.blur)]));
+    const see = new Map(use.map((k) => {
+      const px = new Float64Array(sub.count * 2); const Z = new Float64Array(sub.count); let box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < sub.count; i++) { const [x, y, z] = project(S, i, poses[k], cams[k]); px[i * 2] = x; px[i * 2 + 1] = y; Z[i] = z; box = [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)]; }
+      const vis = occlusion(px, Z, F, box); const cos = facing(S, N, poses[k]);
+      return [k, cos.map((c, i) => c * vis[i])];
+    }));
+    const center = new Map(use.map((k) => { const { R, t } = poses[k]; return [k, [0, 1, 2].map((c) => -(R[c] * t[0] + R[3 + c] * t[1] + R[6 + c] * t[2]))]; }));
+    const D = 2 * Math.round(ps.range / ps.step) + 1; const mid = (D - 1) / 2;
+    const votes = new Float64Array(sub.count * D); const conf = new Float64Array(sub.count);
+    const a = new Float64Array(m); const b = new Float64Array(m);
+    const read = (k, P, out) => { // parche normalizado; false si se sale o no tiene detalle
+      const g = views[k].gray; const I = img.get(k); const { R, t } = poses[k]; const cam = cams[k]; let mean = 0;
+      for (let j = 0; j < m; j++) {
+        const x = P[j * 3]; const y = P[j * 3 + 1]; const z = P[j * 3 + 2]; const iz = cam.f / (R[6] * x + R[7] * y + R[8] * z + t[2]);
+        const u = ((R[0] * x + R[1] * y + R[2] * z + t[0]) * iz + cam.cx - g.x) * g.scale; const v = ((R[3] * x + R[4] * y + R[5] * z + t[1]) * iz + cam.cy - g.y) * g.scale;
+        const x0 = Math.floor(u); const y0 = Math.floor(v);
+        if (!(x0 >= 0 && y0 >= 0 && x0 < g.w - 1 && y0 < g.h - 1)) return false;
+        const fx = u - x0; const fy = v - y0; const q = y0 * g.w + x0;
+        out[j] = (I[q] * (1 - fx) + I[q + 1] * fx) * (1 - fy) + (I[q + g.w] * (1 - fx) + I[q + g.w + 1] * fx) * fy; mean += out[j] / m;
+      }
+      let s = 0; for (let j = 0; j < m; j++) { out[j] -= mean; s += out[j] ** 2; }
+      s = Math.sqrt(s); if (s < 0.9 * (2 * half + 1)) return false;
+      for (let j = 0; j < m; j++) out[j] /= s;
+      return true;
+    };
+    const P = new Float64Array(m * 3);
+    for (let i = 0; i < sub.count; i++) {
+      if (i % 100 === 0) onProgress((pi + i / sub.count) / passes.length);
+      const n = [N[i * 3], N[i * 3 + 1], N[i * 3 + 2]]; const l = Math.hypot(n[0], n[2]) || 1;
+      const e1 = [n[2] / l, 0, -n[0] / l]; const e2 = [n[1] * e1[2], n[2] * e1[0] - n[0] * e1[2], -n[1] * e1[0]];
+      const pairs = [];
+      for (const id of ids) {
+        const mine = use.filter((k) => views[k].video === id && see.get(k)[i] > 0.4);
+        if (mine.length < 2) continue;
+        const ref = mine.reduce((p, k) => (see.get(k)[i] * (0.6 + 0.4 * views[k].quality) > see.get(p)[i] * (0.6 + 0.4 * views[p].quality) ? k : p));
+        const dir = (k) => { const c = center.get(k); const d = [c[0] - S[i * 3], c[1] - S[i * 3 + 1], c[2] - S[i * 3 + 2]]; const h = Math.hypot(...d); return d.map((v) => v / h); };
+        const r = dir(ref); const others = [];
+        for (const k of mine) { if (k === ref) continue; const d = dir(k); const sin = Math.sqrt(Math.max(0, 1 - (r[0] * d[0] + r[1] * d[1] + r[2] * d[2]) ** 2)); if (sin > 0.08) others.push([k, see.get(k)[i] * Math.min(1, sin / 0.3)]); }
+        if (others.length) pairs.push([ref, others.sort((p, q) => q[1] - p[1]).slice(0, 6)]);
+      }
+      if (!pairs.length) continue;
+      const total = pairs.reduce((s, [, os]) => s + os.reduce((q, [, w]) => q + w, 0), 0);
+      for (let d = 0; d < D; d++) {
+        const off = (d - mid) * ps.step; let j = 0;
+        for (let u = -half; u <= half; u++) for (let v = -half; v <= half; v++) { for (let c = 0; c < 3; c++) P[j * 3 + c] = S[i * 3 + c] + off * n[c] + ps.gap * (u * e1[c] + v * e2[c]); j++; }
+        for (const [ref, others] of pairs) {
+          if (!read(ref, P, a)) continue;
+          for (const [k, w] of others) { if (!read(k, P, b)) continue; let ncc = 0; for (let q = 0; q < m; q++) ncc += a[q] * b[q]; votes[i * D + d] += w * Math.max(0, ncc - 0.5) * 2; }
+        }
+      }
+      let top = 0; let mean = 0;
+      for (let d = 0; d < D; d++) { votes[i * D + d] /= total; top = Math.max(top, votes[i * D + d]); mean += votes[i * D + d] / D; }
+      conf[i] = Math.min(1, total / 2) * (top > 0.25 ? 1 : 0); if (conf[i] && top - mean > 0.03) voted++;
+    }
+    // Profundidad de cada punto: votos + suavidad con los vecinos + no alejarse sin motivo.
+    const u = new Float64Array(sub.count);
+    for (let it = 0; it < 60; it++) {
+      for (let i = 0; i < sub.count; i++) {
+        let avg = 0; for (const j of nb[i]) avg += u[j] / nb[i].length;
+        let best = 0; let bs = -Infinity; const val = new Float64Array(D);
+        for (let d = 0; d < D; d++) { const x = (d - mid) * ps.step; val[d] = conf[i] * votes[i * D + d] - 10 * (x - avg) ** 2 - 0.15 * x * x; if (val[d] > bs) { bs = val[d]; best = d; } }
+        let x = (best - mid) * ps.step;
+        if (best > 0 && best < D - 1) { const den = val[best - 1] - 2 * val[best] + val[best + 1]; if (den < -1e-9) x += ps.step * clamp(0.5 * (val[best - 1] - val[best + 1]) / den, -0.5, 0.5); }
+        u[i] += 0.8 * (x - u[i]);
+      }
+    }
+    const Y = new Float64Array(N_LM * 3);
+    for (let i = 0; i < N_LM * 3; i++) Y[i] = X[i] + u[Math.floor(i / 3)] * N[i];
+    const g = similarity(Y, canonical.positions); X = movePoints(Y, g);
+    const NX = vertexNormals(X, canonical.faces);
+    poses = poses.map((p, k) => {
+      const q = movePose(p, g);
+      if (!movePoses) return q;
+      const c = facing(X, NX, q);
+      const w = Float64Array.from(c, (x, i) => smoothstep(0.05, 0.45, x) * (views[k].sure ? views[k].sure[i] : 1) * (views[k].trust ? views[k].trust[i] : 1));
+      return refinePose(X, views[k].P, w, q, cams[k], 0.08 * cams[k].f / q.t[2], 6);
+    });
+  });
+  return { ...shape, positions: X, poses, voted: voted / (passes.length * sub.count) };
+}
+/**
+ * Votación en tres pasadas, de gruesa a fina, y dos rondas más en las que las cámaras se reajustan
+ * buscando en cada imagen los puntos del modelo ya corregido (no los del detector).
+ */
+function refineSurface(shape, canonical, onProgress) {
+  const coarse = { range: 0.9, step: 0.15, gap: 0.2, blur: 3 }; const mid = { range: 0.5, step: 0.1, gap: 0.16, blur: 2 }; const fine = { range: 0.3, step: 0.06, gap: 0.12, blur: 1 };
+  if (shape.views.filter((v) => v.gray).length < 4) return { ...shape, voted: 0 };
+  let r = voteDepth(shape.views, canonical, shape, [coarse, mid, fine], false, (p) => onProgress(0.4 * p));
+  for (let round = 0; round < 2; round++) {
+    const at = shape.views.map((v, k) => {
+      const P = Float64Array.from(v.P);
+      for (let i = 0; i < N_LM; i++) { const q = project(r.positions, i, r.poses[k], r.cams[k]); P[i * 3] = q[0]; P[i * 3 + 1] = q[1]; }
+      return { ...v, P };
+    });
+    const m = refineMatches(at, canonical, r, (p) => onProgress(0.4 + 0.3 * round + 0.1 * p));
+    r = voteDepth(m.views, canonical, r, [mid, fine], true, (p) => onProgress(0.5 + 0.3 * round + 0.2 * p));
+  }
+  if (!r.positions.every(Number.isFinite)) return { ...shape, voted: 0 };
+  return r; // conserva las vistas de shape: sus puntos del detector colocan bien ojos y boca en la textura
+}
+
+/** Resuelve cada video por separado, superpone los modelos y afina la superficie con todos a la vez. */
+export function fuseVideos(views, canonical, onProgress = () => {}) {
+  const ids = Array.from(new Set(views.map((v) => v.video)));
+  if (ids.length < 2) { const s = solveWithImages(views, canonical, (p) => onProgress(0.45 * p)); return { ...refineSurface(s, canonical, (p) => onProgress(0.45 + 0.55 * p)), focals: [s.focal], differences: [], shapes: [s] }; }
+  const rows = ids.map((id) => views.map((v, k) => k).filter((k) => views[k].video === id));
+  let done = 0;
+  const shapes = rows.map((row) => {
+    const s = solveWithImages(row.map((k) => views[k]), canonical, (p) => onProgress(0.4 * (done + p * row.length) / views.length));
+    done += row.length;
+    return s;
+  });
+  const differences = [];
+  for (let a = 0; a < ids.length; a++) for (let b = a + 1; b < ids.length; b++) differences.push({ a: ids[a], b: ids[b], mm: shapeDistance(shapes[a].positions, shapes[b].positions) });
+  const fused = fuseShapes(shapes);
+  const prior = new Float64Array(N_LM * 3);
+  shapes.forEach((s, v) => { movePoints(s.prior, fused.transforms[v]).forEach((x, i) => { prior[i] += x / shapes.length; }); });
+  const all = new Array(views.length); const poses = new Array(views.length); const cams = new Array(views.length);
+  rows.forEach((row, v) => row.forEach((k, j) => {
+    all[k] = { ...shapes[v].views[j], trust: fused.trust[v] };
+    cams[k] = shapes[v].cams[j];
+    poses[k] = movePose(shapes[v].poses[j], fused.transforms[v]);
+  }));
+  const start = { positions: fused.positions, poses, cams, prior, views: all, residual: Math.max(...shapes.map((s) => s.residual)) };
+  const shape = refineSurface(start, canonical, (p) => onProgress(0.42 + 0.58 * p));
+  return { ...shape, views: all, matched: shapes.reduce((a, s) => a + s.matched, 0), focal: shapes[0].focal, focals: shapes.map((s) => s.focal), differences, shapes, fused: fused.positions };
+}
+
 /* =================================================================== rasterizado */
 
 /** Recorre los píxeles de un triángulo 2D: cb(x, y, wa, wb, wc). Incluye los bordes. */
@@ -978,6 +1215,31 @@ function borderMap(canonical, nb) {
 }
 
 /**
+ * Parte de la cara que parece tapada en una vista de frente (pelo, mano, gafas oscuras): compara
+ * cada punto con su simétrico del otro lado. Sirve para no elegir como principal, que es la que pone
+ * los ojos y la boca, una vista con medio ojo cubierto.
+ */
+export function coveredShare(view, canonical) {
+  const { crop, lm, W, H } = view; const X = canonical.positions;
+  if (!crop) return 0;
+  const border = borderMap(canonical, neighborsOf(canonical.faces, N_LM));
+  const tone = Float64Array.from({ length: N_LM }, (_, i) => {
+    const x = (lm[i * 3] * W - crop.x) * crop.scale; const y = (lm[i * 3 + 1] * H - crop.y) * crop.scale; const r = Math.max(1, Math.round(crop.w / 120));
+    let s = 0; let n = 0;
+    for (let b = -r; b <= r; b++) for (let a = -r; a <= r; a++) { const u = Math.round(x) + a; const v = Math.round(y) + b; if (u >= 0 && v >= 0 && u < crop.w && v < crop.h) { const p = (v * crop.w + u) * 4; s += luma(crop.data[p], crop.data[p + 1], crop.data[p + 2]); n++; } }
+    return n ? Math.log(s / n + 8) : NaN;
+  });
+  const pairs = [];
+  for (let i = 0; i < N_LM; i++) {
+    if (X[i * 3] < 0.8 || border[i] > 0) continue;
+    let j = 0; let best = Infinity;
+    for (let k = 0; k < N_LM; k++) { const d = (X[k * 3] + X[i * 3]) ** 2 + (X[k * 3 + 1] - X[i * 3 + 1]) ** 2 + (X[k * 3 + 2] - X[i * 3 + 2]) ** 2; if (d < best) { best = d; j = k; } }
+    const d = tone[i] - tone[j]; if (Number.isFinite(d)) pairs.push(d);
+  }
+  const mid = median(pairs); // la luz de lado aclara toda una mitad por igual
+  return pairs.length ? pairs.filter((d) => Math.abs(d - mid) > 0.6).length / pairs.length : 0;
+}
+/**
  * Proyecta la textura. views: las de solveShape, y las de textura llevan además
  * crop = { x, y, scale, w, h, data } (recorte RGBA de la cara; scale = px del recorte por px del cuadro).
  */
@@ -1045,6 +1307,10 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
       for (let c = 0; c < 3; c++) g[i * 3 + c] = clamp(Math.log((patch[m][i * 3 + c] + 4) / (patch[k][i * 3 + c] + 4)), -0.7, 0.7);
     }
     if (cnt < 12) return null;
+    // Donde una vista tiene pelo y la otra piel, la diferencia no es de luz: ese punto no cuenta.
+    const mean = (i) => (g[i * 3] + g[i * 3 + 1] + g[i * 3 + 2]) / 3;
+    const typical = median(Array.from(known.keys()).filter((i) => known[i]).map(mean));
+    for (let i = 0; i < N_LM; i++) if (known[i] && Math.abs(mean(i) - typical) > 0.3) known[i] = 0;
     return sub.linear(smoothOver(diffuse(g, known, nb, 3, 150), nb, 3, 10), 3);
   });
 
@@ -1062,16 +1328,50 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
   for (let i = 0; i < N_LM; i++) { // quita barba, lunares y sombras muy marcadas de la referencia
     if (trusted[i] && Math.abs(Math.log((luma(skin[i * 3], skin[i * 3 + 1], skin[i * 3 + 2]) + 4) / (yMed + 4))) > 0.55) trusted[i] = 0;
   }
-  const expectedCoarse = diffuse(skin, trusted, nb, 3, 400);
+  const fair = trusted.map((t, i) => (t && Math.abs(Math.log((luma(skin[i * 3], skin[i * 3 + 1], skin[i * 3 + 2]) + 4) / (yMed + 4))) < 0.35 ? 1 : 0));
+  let expectedCoarse = diffuse(skin, fair, nb, 3, 400);
   if (!expectedCoarse) throw codedError('TEXTURE', 'No se encontró una zona de piel visible para la textura.');
+  // La zona fiable crece hacia el borde: se aceptan la frente y los lados donde alguna vista
+  // muestra un color compatible con la piel vecina, y el relleno toma el tono de ahí.
+  for (let round = 0; round < 4; round++) {
+    for (let i = 0; i < N_LM; i++) {
+      if (fair[i] || feature[i] || !nb[i].some((j) => fair[j])) continue;
+      const e = [expectedCoarse[i * 3], expectedCoarse[i * 3 + 1], expectedCoarse[i * 3 + 2]]; const eY = luma(...e) + 4; const sum = [0, 0, 0]; let w = 0;
+      info.forEach((v, k) => {
+        if (v.raw[i] < 0.2) return;
+        const c = [0, 1, 2].map((ch) => patch[k][i * 3 + ch] * gainAt(k, i, ch)); const Y = luma(...c) + 4; const t = eY / Y;
+        const tone = Math.log(Y / eY); const chroma = Math.hypot(c[0] * t - e[0], (c[1] * t - e[1]) * 1.2, c[2] * t - e[2]) / eY;
+        if (tone < -0.2 || tone > 0.3 || chroma > 0.14) return;
+        w += v.raw[i]; for (let ch = 0; ch < 3; ch++) sum[ch] += v.raw[i] * c[ch];
+      });
+      if (w > 0) { fair[i] = 2; for (let ch = 0; ch < 3; ch++) skin[i * 3 + ch] = sum[ch] / w; }
+    }
+    expectedCoarse = diffuse(skin, fair, nb, 3, 400);
+  }
+  for (let i = 0; i < N_LM; i++) { // el relleno no debe heredar la sombra del pelo que tiene al lado
+    if (fair[i]) continue;
+    const d = Math.log((luma(expectedCoarse[i * 3], expectedCoarse[i * 3 + 1], expectedCoarse[i * 3 + 2]) + 4) / (yMed + 4));
+    for (let c = 0; c < 3; c++) expectedCoarse[i * 3 + c] *= Math.exp(clamp(d, -0.12, 0.12) - d);
+  }
   const expected = sub.linear(smoothOver(expectedCoarse, nb, 3, 6), 3);
   const borderFine = sub.linear(border, 1);
+  const fineNb = neighborsOf(F, n);
+  const agree = consensus({ info, m, gains, expected, borderFine, fineFeature: sub.linear(Float64Array.from(feature), 1), sample, n, fineNb });
+
+  // Luz: se quita la mayor parte del sombreado suave (un lado más oscuro que el otro) que quedó
+  // grabado en la piel, para que el visor o Blender puedan iluminar el modelo a su manera.
+  const relight = unshade(skin, trusted, vertexNormals(coarse, canonical.faces), normals);
+  for (let k = 0; k < info.length; k++) {
+    const g = gains[k] || new Float64Array(n * 3);
+    for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) g[i * 3 + c] += relight[i * 3 + c];
+    gains[k] = g;
+  }
+  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) expected[i * 3 + c] = Math.min(255, expected[i * 3 + c] * Math.exp(relight[i * 3 + c]));
 
   // 4. Pesos: manda la vista que mejor ve cada zona; los ojos y la boca salen de una sola.
-  const fineNb = neighborsOf(F, n);
-  const weights = info.map((v) => {
+  const weights = info.map((v, k) => {
     const w = new Float64Array(n);
-    for (let i = 0; i < n; i++) w[i] = v.raw[i] * (0.4 + 0.6 * v.quality) * (v.main ? 1.12 + 1.5 * fineFeature[i] : 1);
+    for (let i = 0; i < n; i++) w[i] = v.raw[i] * agree[k][i] * (0.4 + 0.6 * v.quality) * (v.main ? 1.12 + 1.5 * fineFeature[i] : 1);
     return w;
   });
   const cover = new Float64Array(n);
@@ -1113,7 +1413,7 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
     if (W > 0) { covered++; tex[p] = R / W; tex[p + 1] = G / W; tex[p + 2] = B / W; }
     else if (mix(fineFeature, 1, 0, wa, wb, wc) > 0.3) { // pliegue entre los labios o del párpado
       sample(info[m].crop, mix(info[m].px, 2, 0, wa, wb, wc), mix(info[m].px, 2, 1, wa, wb, wc), o);
-      for (let ch = 0; ch < 3; ch++) tex[p + ch] = o[ch];
+      for (let ch = 0; ch < 3; ch++) tex[p + ch] = o[ch] * Math.exp(mix(gains[m], 3, ch, wa, wb, wc));
     } else for (let ch = 0; ch < 3; ch++) tex[p + ch] = mix(expected, 3, ch, wa, wb, wc);
     tex[p + 3] = 255;
   });
@@ -1174,13 +1474,146 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
       if (m1 > 0.002) for (let ch = 0; ch < 3; ch++) tex[p + ch] += (bil(exp, 3, ch) - tex[p + ch]) * m1;
     }
   }
+  const detail = detailMap(tex, size, mask, S, eachTexel, fineFeature);
   padTexture(tex, size, 8);
   let sr = 0; let sg = 0; let sb = 0;
   for (let i = 0; i < N_LM; i++) { sr += expectedCoarse[i * 3]; sg += expectedCoarse[i * 3 + 1]; sb += expectedCoarse[i * 3 + 2]; }
   return {
     data: tex, size, coverage: covered / Math.max(1, area), cleaned: cleaned / Math.max(1, cells),
-    skin: [sr / N_LM, sg / N_LM, sb / N_LM].map(Math.round), views: use.length,
+    skin: [sr / N_LM, sg / N_LM, sb / N_LM].map(Math.round), views: use.length, detail,
+    matrix: coverageMatrix(info, views, agree, canonical),
   };
+}
+
+/**
+ * Acuerdo entre vistas, de 0 a 1, por vértice. Una vista pierde peso donde no muestra piel (pelo,
+ * gorra, fondo) o donde tiene un brillo o una sombra que las demás no ven. Así, lo que tapa la
+ * piel en un video se toma de otro.
+ */
+function consensus({ info, m, gains, expected, borderFine, fineFeature, sample, n, fineNb }) {
+  const o = [0, 0, 0];
+  const colors = info.map(({ crop, px }, k) => {
+    const C = new Float64Array(n * 3); const r = Math.max(1, crop.w / 160);
+    for (let i = 0; i < n; i++) {
+      for (const [a, b] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) { sample(crop, px[i * 2] + a * r, px[i * 2 + 1] + b * r, o); for (let c = 0; c < 3; c++) C[i * 3 + c] += o[c] / 5; }
+      if (gains[k]) for (let c = 0; c < 3; c++) C[i * 3 + c] *= Math.exp(gains[k][i * 3 + c]);
+    }
+    return C;
+  });
+  const out = info.map(() => new Float64Array(n).fill(1));
+  for (let i = 0; i < n; i++) {
+    const seen = info.map((v, k) => k).filter((k) => info[k].raw[i] > (k === m && fineFeature[i] > 0.05 ? 0.04 : 0.15));
+    if (seen.length < 2) continue;
+    const Y = seen.map((k) => Math.log(luma(colors[k][i * 3], colors[k][i * 3 + 1], colors[k][i * 3 + 2]) + 4));
+    if (fineFeature[i] > 0.05) { // ojos, cejas, nariz y boca no tienen color de piel: se comparan con la vista principal
+      const j = seen.indexOf(m);
+      if (j >= 0) { seen.forEach((k, q) => { if (q !== j) out[k][i] = 1 - 0.998 * smoothstep(0.2, 0.45, Math.abs(Y[q] - Y[j])); }); continue; }
+      if (fineFeature[i] > 0.7) continue;
+    }
+    const e = [expected[i * 3], expected[i * 3 + 1], expected[i * 3 + 2]]; const eY = luma(...e) + 4;
+    // Si las vistas se parecen, la referencia es la mediana. Si no (unas ven pelo y otras piel), la
+    // mediana no es de nadie: se toma la vista más cercana al color de piel esperado.
+    const split = Math.max(...Y) - Math.min(...Y) > 0.3; const skinY = Math.log(eY);
+    const ref = split ? Y.reduce((a, y) => (Math.abs(y - skinY) < Math.abs(a - skinY) ? y : a)) : median(Y);
+    seen.forEach((k, j) => {
+      let bad = 0;
+      if (borderFine[i] > 0.05) {
+        const s = eY / Math.exp(Y[j]); const c = colors[k];
+        const chroma = Math.hypot(c[i * 3] * s - e[0], (c[i * 3 + 1] * s - e[1]) * 1.2, c[i * 3 + 2] * s - e[2]) / (0.30 * eY);
+        bad = smoothstep(0.75, 1.1, Math.hypot((Y[j] - Math.log(eY)) / 0.42, chroma) * borderFine[i]);
+      }
+      if (split || seen.length >= 3) bad = Math.max(bad, smoothstep(0.16, 0.4, Y[j] - ref), smoothstep(0.3, 0.6, ref - Y[j]));
+      out[k][i] = 1 - 0.998 * bad;
+    });
+  }
+  // Se ensancha la zona descartada para que no asome el borde del pelo, y se suaviza.
+  const widen = (a) => a.map((v, i) => fineNb[i].reduce((q, j) => Math.min(q, a[j]), v));
+  return out.map((a) => smoothOver(widen(widen(a)), fineNb, 1, 2));
+}
+
+/**
+ * Corrección de luz por vértice y canal (en logaritmo): ajusta color = a + b·normal sobre la piel y
+ * quita parte de b. Va por canal porque el lado con más luz suele ser también más pálido.
+ */
+function unshade(skin, trusted, coarseNormals, fineNormals) {
+  const n = fineNormals.length / 3; const out = new Float64Array(n * 3);
+  const ids = Array.from({ length: N_LM }, (_, i) => i).filter((i) => trusted[i]);
+  for (let ch = 0; ch < 3; ch++) {
+    let w = new Float64Array(N_LM).fill(1); let x = null;
+    const y = (i) => Math.log(skin[i * 3 + ch] + 4);
+    const at = (N, i) => x[1] * N[i * 3] + x[2] * N[i * 3 + 1] + x[3] * N[i * 3 + 2];
+    for (let it = 0; it < 5; it++) {
+      const A = new Float64Array(16); const b = new Float64Array(4);
+      for (const i of ids) {
+        const r = [1, coarseNormals[i * 3], coarseNormals[i * 3 + 1], coarseNormals[i * 3 + 2]];
+        for (let p = 0; p < 4; p++) { b[p] += w[i] * r[p] * y(i); for (let q = 0; q < 4; q++) A[p * 4 + q] += w[i] * r[p] * r[q]; }
+      }
+      for (let p = 1; p < 4; p++) A[p * 5] += 2; // con poca piel visible casi no se corrige
+      x = solveLinear(A, b, 4);
+      if (!x) return new Float64Array(n * 3);
+      w = w.map((_, i) => { const e = Math.abs(x[0] + at(coarseNormals, i) - y(i)); return e > 0.12 ? 0.12 / e : 1; });
+    }
+    const ref = median(ids.map((i) => at(coarseNormals, i)));
+    for (let i = 0; i < n; i++) out[i * 3 + ch] = clamp(-0.55 * (at(fineNormals, i) - ref), -0.3, 0.3);
+  }
+  return out;
+}
+/**
+ * Relieve fino (mapa de normales, espacio tangente) estimado del detalle de la textura: lo más
+ * oscuro que su alrededor se trata como hundido. Da aspecto de piel; no es una medida.
+ */
+function detailMap(tex, size, mask, S, eachTexel, fineFeature) {
+  const D = Math.min(1024, size); const k = size / D; const Y = new Float32Array(D * D); const inside = new Uint8Array(D * D);
+  let sum = 0; let cnt = 0;
+  for (let i = 0; i < D * D; i++) {
+    const x0 = (i % D) * k; const y0 = Math.floor(i / D) * k; let v = 0; let c = 0;
+    for (let y = y0; y < y0 + k; y++) for (let x = x0; x < x0 + k; x++) { const p = (y * size + x) * 4; if (tex[p + 3]) { v += luma(tex[p], tex[p + 1], tex[p + 2]); c++; } }
+    if (c) { Y[i] = v / c; inside[i] = 1; sum += Y[i]; cnt++; }
+  }
+  for (let i = 0; i < Y.length; i++) if (!inside[i]) Y[i] = sum / Math.max(1, cnt);
+  const near = blurGray(Y, D, D, 1); const far = blurGray(Y, D, D, 9);
+  const keep = new Float32Array(D * D);
+  eachTexel(D, (i, mix, wa, wb, wc) => { keep[i] = 1 - smoothstep(0, 0.5, mix(fineFeature, 1, 0, wa, wb, wc)); });
+  const soft = blurGray(keep, D, D, 6); const h = new Float32Array(D * D);
+  for (let i = 0; i < h.length; i++) {
+    const hidden = mask[Math.floor(Math.floor(i / D) * S / D) * S + Math.floor((i % D) * S / D)];
+    h[i] = clamp((near[i] - far[i]) / (far[i] + 20), -0.12, 0.12) * soft[i] * keep[i] * (1 - hidden);
+  }
+  const out = new Uint8ClampedArray(D * D * 4);
+  for (let y = 0; y < D; y++) {
+    for (let x = 0; x < D; x++) {
+      const i = y * D + x; const gx = (h[y * D + Math.min(D - 1, x + 1)] - h[y * D + Math.max(0, x - 1)]) * 5; const gy = (h[Math.min(D - 1, y + 1) * D + x] - h[Math.max(0, y - 1) * D + x]) * 5;
+      const l = Math.hypot(gx, gy, 1); // +X a la derecha y +Y hacia arriba de la imagen, como pide glTF
+      out.set([128 - 127 * gx / l, 128 + 127 * gy / l, 128 + 127 / l, 255], i * 4);
+    }
+  }
+  return { data: out, size: D };
+}
+
+export const ZONES = Object.freeze(['Frente', 'Ojos', 'Nariz', 'Mejilla izquierda', 'Mejilla derecha', 'Boca y mentón']);
+
+/** Zona de la cara de cada punto de control (izquierda y derecha, como se ven en la imagen). */
+export function zoneOf(canonical) {
+  const X = canonical.positions; const y = (i) => X[i * 3 + 1];
+  const brow = Math.min(...[...REGIONS.browR, ...REGIONS.browL].map(y)); const eyeLow = Math.min(...[...REGIONS.eyeR, ...REGIONS.eyeL].map(y)); const mouth = y(0) + 0.3;
+  const wing = Math.max(...REGIONS.nostrils.map((i) => Math.abs(X[i * 3]))) + 0.5;
+  return Uint8Array.from({ length: N_LM }, (_, i) => {
+    const x = X[i * 3];
+    if (y(i) > brow + 0.5) return 0;
+    if (Math.abs(x) < (y(i) < eyeLow ? wing : 0.9) && y(i) > mouth) return 2;
+    if (y(i) > eyeLow - 0.3) return 1;
+    if (y(i) < mouth && Math.abs(x) < 3.4) return 5;
+    return x < 0 ? 3 : 4;
+  });
+}
+
+/** Matriz para el informe: porcentaje de cada zona que se ve bien y sin tapar en cada video. */
+function coverageMatrix(info, views, agree, canonical) {
+  const zone = zoneOf(canonical); const ids = Array.from(new Set(views.map((v) => v.video || 0))).sort((a, b) => a - b);
+  const good = ids.map((id) => Uint8Array.from({ length: N_LM }, (_, i) => (info.some((v, k) => (views[v.k].video || 0) === id && v.raw[i] * agree[k][i] > 0.35) ? 1 : 0)));
+  const count = new Float64Array(ZONES.length); zone.forEach((z) => { count[z]++; });
+  const row = (test) => { const r = new Float64Array(ZONES.length); zone.forEach((z, i) => { if (test(i)) r[z]++; }); return Array.from(r, (v, z) => v / count[z]); };
+  return { zones: ZONES.slice(), videos: ids.map((id, v) => ({ video: id, seen: row((i) => good[v][i]) })), combined: row((i) => good.some((g) => g[i])) };
 }
 
 /** Extiende el borde unos píxeles para que el filtrado del visor no muestre una costura. */
@@ -1227,13 +1660,14 @@ export function checkMesh(X, F, X0) {
   return { degenerate, flippedArea: flipped / (total || 1) };
 }
 /**
- * views: [{ lm (normalizado, ≥468×3), W, H, box, quality, crop? }]; views[mainIndex] es el principal.
+ * views: [{ video, lm (normalizado, ≥468×3), W, H, box, quality, gray?, crop? }]; views[mainIndex] es
+ * el principal y video, el número del video del que sale (con uno solo se puede omitir).
  */
 export function reconstruct({ views, mainIndex = 0, canonical, textureSize = 2048 }, onProgress = () => {}) {
   if (!views.length) throw codedError('NO_FRAMES', 'No hay fotogramas válidos.');
   const V = views.map((v) => ({ ...v, quality: Math.max(0.05, v.quality || 0.05), P: landmarksToPixels(v.lm, v.W, v.H) }));
   onProgress('shape', 0);
-  const shape = solveWithImages(V, canonical, (p) => onProgress('shape', p));
+  const shape = fuseVideos(V, canonical, (p) => onProgress('shape', p));
   onProgress('mesh', 0);
   const sub = new Subdivider(canonical.faces, N_LM, 2);
   const fine = sub.smooth(shape.positions);
@@ -1244,43 +1678,46 @@ export function reconstruct({ views, mainIndex = 0, canonical, textureSize = 204
     views: shape.views, poses: shape.poses, cams: shape.cams, mainIndex, fine, coarse: shape.positions, sub,
     uvFine: uvs, canonical, size: textureSize, onProgress: (p) => onProgress('texture', p),
   });
+  const normals = vertexNormals(fine, sub.faces);
   const ang = shape.poses.map((p) => headAngles(p.R));
   const spanOf = (k) => Math.max(...ang.map((a) => a[k])) - Math.min(...ang.map((a) => a[k]));
   return {
-    positions: Float32Array.from(fine), normals: Float32Array.from(vertexNormals(fine, sub.faces)),
+    positions: Float32Array.from(fine), normals: Float32Array.from(normals), tangents: vertexTangents(fine, normals, uvs, sub.faces),
     uvs: Float32Array.from(uvs), faces: sub.faces, control: Float32Array.from(shape.positions),
-    texture, check, residual: shape.residual, focal: shape.focal, matched: shape.matched, yawSpan: spanOf('yaw'), pitchSpan: spanOf('pitch'), angles: ang,
+    texture, check, residual: shape.residual, focal: shape.focal, matched: shape.matched, voted: shape.voted, differences: shape.differences, yawSpan: spanOf('yaw'), pitchSpan: spanOf('pitch'), angles: ang,
   };
 }
 
 /* =================================================================== archivos */
 
-/** GLB (glTF 2.0 binario) con malla, normales, UV y textura incrustada. Unidades: metros. */
-export function buildGlb({ positions, normals, uvs, faces, image, mime }) {
+/** GLB (glTF 2.0 binario) con malla, normales, UV, textura y, si se da, relieve fino. Unidades: metros. */
+export function buildGlb({ positions, normals, uvs, faces, image, mime, tangents = null, relief = null, reliefMime = 'image/png' }) {
   const n = positions.length / 3;
   const pos = Float32Array.from(positions, (v) => v * 0.01);
   const idx = n < 65535 ? Uint16Array.from(faces) : Uint32Array.from(faces);
   const min = [Infinity, Infinity, Infinity]; const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < pos.length; i++) { const c = i % 3; if (pos[i] < min[c]) min[c] = pos[i]; if (pos[i] > max[c]) max[c] = pos[i]; }
-  const parts = [pos, normals, uvs, idx, image];
+  const bump = !!(relief && tangents);
+  const parts = [pos, normals, uvs, idx, image, ...(bump ? [relief, tangents] : [])];
   const views = []; let off = 0;
   parts.forEach((p, i) => {
-    views.push({ buffer: 0, byteOffset: off, byteLength: p.byteLength, ...(i < 3 ? { target: 34962 } : i === 3 ? { target: 34963 } : {}) });
+    views.push({ buffer: 0, byteOffset: off, byteLength: p.byteLength, ...(i < 3 || i === 6 ? { target: 34962 } : i === 3 ? { target: 34963 } : {}) });
     off += Math.ceil(p.byteLength / 4) * 4;
   });
   const json = {
     asset: { version: '2.0', generator: 'FaceOverlay Rostro 3D' },
     scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: 'face' }],
-    meshes: [{ name: 'face_mesh', primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 }, indices: 3, material: 0, mode: 4 }] }],
-    materials: [{ name: 'face_skin', doubleSided: true, pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: 0.85 } }],
-    textures: [{ source: 0, sampler: 0 }],
+    meshes: [{ name: 'face_mesh', primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2, ...(bump ? { TANGENT: 4 } : {}) }, indices: 3, material: 0, mode: 4 }] }],
+    materials: [{ name: 'face_skin', doubleSided: true, pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: bump ? 0.6 : 0.85 }, ...(bump ? { normalTexture: { index: 1, scale: 1 } } : {}) }],
+    textures: [{ source: 0, sampler: 0 }, ...(bump ? [{ source: 1, sampler: 0 }] : [])],
     samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }],
-    images: [{ name: 'face_texture', bufferView: 4, mimeType: mime }],
+    images: [{ name: 'face_texture', bufferView: 4, mimeType: mime }, ...(bump ? [{ name: 'face_relief', bufferView: 5, mimeType: reliefMime }] : [])],
     accessors: [
       { bufferView: 0, componentType: 5126, count: n, type: 'VEC3', min, max },
       { bufferView: 1, componentType: 5126, count: n, type: 'VEC3' },
       { bufferView: 2, componentType: 5126, count: n, type: 'VEC2' },
       { bufferView: 3, componentType: idx.BYTES_PER_ELEMENT === 2 ? 5123 : 5125, count: idx.length, type: 'SCALAR' },
+      ...(bump ? [{ bufferView: 6, componentType: 5126, count: n, type: 'VEC4' }] : []),
     ],
     bufferViews: views, buffers: [{ byteLength: off }],
   };
@@ -1312,7 +1749,7 @@ export function validateGlb(bytes) {
   const read = (i) => {
     const a = g.accessors[i]; const v = g.bufferViews[a.bufferView];
     const T = { 5126: Float32Array, 5123: Uint16Array, 5125: Uint32Array }[a.componentType];
-    const len = a.count * { SCALAR: 1, VEC2: 2, VEC3: 3 }[a.type];
+    const len = a.count * { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[a.type];
     if (v.byteOffset % T.BYTES_PER_ELEMENT || v.byteOffset + v.byteLength > bl || v.byteLength !== len * T.BYTES_PER_ELEMENT) fail('accesor fuera del búfer');
     return new T(bytes.slice(base + v.byteOffset, base + v.byteOffset + v.byteLength).buffer);
   };
@@ -1324,9 +1761,14 @@ export function validateGlb(bytes) {
   for (const i of I) if (i >= n) fail('índice fuera de rango');
   for (const u of U) if (u < -1e-4 || u > 1.0001) fail('coordenada UV fuera de 0–1');
   for (let i = 0; i < N.length; i += 3) if (Math.abs(Math.hypot(N[i], N[i + 1], N[i + 2]) - 1) > 1e-2) fail('normal sin normalizar');
+  if (prim.attributes.TANGENT !== undefined) {
+    const T = read(prim.attributes.TANGENT);
+    if (T.length !== n * 4) fail('tangentes de distinto tamaño');
+    for (let i = 0; i < T.length; i += 4) if (!(Math.abs(Math.hypot(T[i], T[i + 1], T[i + 2]) - 1) < 1e-2) || Math.abs(T[i + 3]) !== 1) fail('tangente incorrecta');
+  }
   const iv = g.bufferViews[g.images[0].bufferView];
   const img = bytes.slice(base + iv.byteOffset, base + iv.byteOffset + iv.byteLength);
-  return { vertices: n, triangles: I.length / 3, image: img, mime: g.images[0].mimeType, positions: P };
+  return { vertices: n, triangles: I.length / 3, image: img, mime: g.images[0].mimeType, positions: P, relief: g.images.length > 1 };
 }
 
 const CRC = (() => {
@@ -1367,7 +1809,7 @@ if (typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlob
   globalThis.onmessage = (ev) => {
     try {
       const r = reconstruct(ev.data, (stage, p) => globalThis.postMessage({ type: 'progress', stage, p }));
-      globalThis.postMessage({ type: 'done', result: r }, [r.texture.data.buffer]);
+      globalThis.postMessage({ type: 'done', result: r }, [r.texture.data.buffer, r.texture.detail.data.buffer]);
     } catch (e) {
       globalThis.postMessage({ type: 'error', error: { code: e.code || 'ENGINE', message: String(e.message || e) } });
     }

@@ -418,28 +418,43 @@ borde. Si el proyecto ya tiene algún keyframe, se copia su estructura para los 
 
 ## Rostro 3D
 
-Crea un modelo 3D con textura a partir de un video de alrededor de 1 minuto. Todo ocurre en el
-navegador: **no necesita Python** ni ningún programa aparte, funciona en el móvil y sin conexión.
+Crea un modelo 3D con textura **fusionando de 2 a 4 videos de la misma persona**, de alrededor de
+1 minuto cada uno. Los resultados se superponen: lo que un video no muestra, o muestra tapado, se
+toma de otro. Con un solo video también funciona, pero sale menos completo. Todo ocurre en el
+navegador: **no necesita Python** ni ningún programa aparte, y funciona sin conexión.
 
 ### Cómo se usa
 
 1. Abre la app y pulsa **Abrir Rostro 3D** (o entra en `rostro3d.html`).
-2. Elige un video MP4 o MOV (también WebM) de 3 s a 3 min con una sola cara.
-3. Marca las dos confirmaciones de consentimiento y pulsa **Reconstruir en 3D**.
-4. Gira el modelo en pantalla y descarga `salida_3d.zip`, o cada archivo por separado.
+2. Elige 2 o más videos MP4 o MOV (también WebM) de 3 s a 3 min, con una sola cara. Puedes
+   elegirlos juntos o ir añadiéndolos.
+3. Marca las dos confirmaciones de consentimiento y pulsa **Fusionar 2 videos en 3D**.
+4. Gira el modelo en pantalla, mira la **Matriz de fusión** y descarga `salida_3d.zip`, o cada
+   archivo por separado.
 
-Cómo grabar: gira la cabeza despacio de un lado al otro hasta ver media cara y luego un poco
-arriba y abajo; boca cerrada, expresión neutra, luz suave de frente, pelo recogido, sin gafas y
-con la cara ocupando al menos un tercio del alto.
+Cómo grabar, siempre despacio:
+
+- **Video 1:** gira la cabeza de un lado al otro, hasta ver media cara.
+- **Video 2:** sube y baja la cabeza, girando también un poco. Mejor con otra luz o en otro lugar.
+- En los dos: boca cerrada, expresión neutra, luz suave de frente, pelo recogido, sin gafas y con
+  la cara ocupando al menos un tercio del alto.
+
+Repetir el mismo movimiento ayuda poco: cada video debe mostrar algo distinto.
+
+### Matriz de fusión
+
+La tabla que aparece con el resultado indica qué parte de cada zona (frente, ojos, nariz, mejillas,
+boca y mentón) se ve bien y sin tapar en cada video, y en la fusión. Si una zona sigue baja en la
+columna **Fusión**, graba otro video que la muestre.
 
 ### Archivos de salida
 
 | Archivo | Contenido |
 |---|---|
-| `face_mesh.glb` | Malla (7257 vértices, 14 368 triángulos) con UV, normales y textura incrustada. glTF 2.0 |
+| `face_mesh.glb` | Malla (7257 vértices, 14 368 triángulos) con UV, normales, textura y mapa de relieve incrustados. glTF 2.0 |
 | `face_texture.png` | Textura de la piel, 2048×2048 (1024×1024 si la cara se ve pequeña), con transparencia fuera de la cara |
 | `face_uv.png` | Mapa UV plano con ojos, cejas, nariz, boca y contorno marcados |
-| `reconstruction.json` | Fotogramas analizados y usados, recuadro de la cara en el fotograma principal, vértices y triángulos, calidad, avisos, error y `status` |
+| `reconstruction.json` | Datos de cada video (`videos`), matriz de fusión (`fusion`), fotogramas analizados y usados, recuadro de la cara en el fotograma principal, vértices y triángulos, calidad, avisos, error y `status` |
 
 `status` vale `success`, `partial` (se puede usar, con las limitaciones de `warnings`) o `failed`
 (`error` explica el motivo). Si falla, la página ofrece descargar el informe.
@@ -448,18 +463,25 @@ Para abrir el modelo en Blender: *Archivo → Importar → glTF 2.0*.
 
 ### Cómo funciona
 
-1. **Análisis.** Toma entre 40 y 180 fotogramas y detecta la cara en cada uno. Descarta los que no
-   tienen cara y los que salen borrosos, repetidos o con la cara muy pequeña.
-2. **Selección.** Busca el tramo más nítido, con expresión neutra y giro suave. De él elige hasta 20
-   fotogramas de ángulos distintos para la forma y 8 para la textura.
+1. **Análisis.** Toma fotogramas de cada video (hasta 180 con uno, 120 por video con dos) y detecta
+   la cara en cada uno. Descarta los que no tienen cara y los que salen borrosos, repetidos o con la
+   cara muy pequeña. Un video que no sirve se omite y se explica el motivo.
+2. **Selección.** Busca el tramo más nítido, con expresión neutra y giro suave. De él elige los
+   fotogramas de ángulos más distintos para la forma y para la textura.
 3. **Forma.** Los 468 puntos de MediaPipe son los mismos en todos los fotogramas, así que sirven de
    correspondencias. Se calcula la posición de la cámara en cada uno y se ajustan a la vez
    cámaras y puntos (ajuste de haces). Después se corrigen los puntos comparando la piel entre
-   fotogramas y se estima el zoom de la cámara.
-4. **Malla.** Parte de la malla que trae el propio modelo de MediaPipe, con su mapa UV, y la
+   fotogramas y se estima el zoom de la cámara. Se hace por separado con cada video.
+4. **Fusión.** Las formas se superponen y cada punto se combina según lo bien que lo midió cada
+   video en cada dirección (una matriz de 3×3 por punto). Después los fotogramas de todos los videos
+   votan juntos la profundidad de cada punto: gana aquella en la que la piel coincide en todos.
+5. **Malla.** Parte de la malla que trae el propio modelo de MediaPipe, con su mapa UV, y la
    subdivide dos veces para suavizarla.
-5. **Textura.** Combina los fotogramas que mejor ven cada zona e iguala su brillo. Lo que tapan el
-   pelo o el fondo se rellena con el color de piel cercano.
+6. **Textura.** Combina los fotogramas que mejor ven cada zona, iguala su luz y descarta los que no
+   concuerdan con los demás, por ejemplo por un mechón de pelo. Lo que está tapado en todos se
+   rellena con el color de piel cercano.
+7. **Relieve e iluminación.** Del detalle de la piel sale un mapa de relieve fino, y el visor aplica
+   una luz pensada para piel.
 
 ### Por qué no usa COLMAP, OpenMVS ni DECA
 
@@ -474,14 +496,19 @@ permite publicarlo en GitHub. El módulo no añade dependencias.
 
 ### Limitaciones
 
-- **No es un escáner.** Capta las proporciones de la cara, no arrugas, poros ni orejas. Suaviza los
-  rasgos muy marcados hacia una cara promedio, sobre todo lo que sobresale la nariz.
+- **No es un escáner.** Capta las proporciones de la cara, no las orejas, y suaviza los rasgos muy
+  marcados hacia una cara promedio. El relieve fino de la piel es una **estimación** hecha a partir
+  de la textura, no una medida.
+- **No comprueba que sea la misma persona.** Si las formas se diferencian más de 2,5 mm avisa, pero
+  dos personas parecidas pueden pasar sin aviso. Mezclarlas da una cara que no es de nadie.
+- Más videos tardan más y usan más memoria. En un teléfono puede llevar varios minutos: si se queda
+  corto, usa 2 videos.
 - **El tamaño no es real.** Un video no permite saber cuánto mide la cara: el modelo usa el tamaño de
   una cara promedio. No sirve para medir ni para uso médico.
 - No incluye pelo, cuello ni la parte de atrás de la cabeza.
 - Con poco giro (menos de 25°) la profundidad sale de una cara promedio y el resultado es `partial`.
-- La luz del video queda en la textura: los brillos y las sombras fuertes se ven en el modelo.
-- Las zonas tapadas por pelo o gafas se rellenan con un color liso.
+- Las sombras se atenúan, pero no desaparecen: los brillos y las sombras fuertes se ven en el modelo.
+- Las zonas tapadas en todos los videos, por pelo o gafas, se rellenan con un color liso.
 - Mantén la pestaña visible mientras trabaja. Si la ocultas, se pausa.
 
 ### Privacidad
@@ -494,7 +521,7 @@ hasta que los descargas.
 ### Pruebas automáticas
 
 Abre `pruebas-3d.html` y pulsa **Ejecutar pruebas**. Comprueba el motor con una cara artificial de
-forma conocida. En la misma página puedes elegir tu `salida_3d.zip` para verificar que el GLB es
+forma conocida, también fusionando dos videos que muestran lados distintos. En la misma página puedes elegir tu `salida_3d.zip` para verificar que el GLB es
 válido, que las imágenes tienen una resolución correcta y que el informe está completo.
 
 ## Licencias de terceros
