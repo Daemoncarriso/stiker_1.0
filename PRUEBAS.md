@@ -71,6 +71,20 @@ Antes de empezar:
 | R15 | **Luz de piel** | Tras reconstruir, girar el modelo con el dedo. Abrir `face_mesh.glb` en otro visor (por ejemplo Blender). | Las cuencas de los ojos, las fosas nasales y la línea de los labios quedan más oscuras; la nariz y la frente tienen un brillo suave que se mueve al girar. El otro visor muestra las mismas sombras. |
 | R13 | **Personas distintas** | Un video de cada persona. | Suele avisar de que las formas se diferencian. No es una comprobación de identidad. |
 
+### Recorte y stickers
+
+| # | Prueba | Pasos | Resultado esperado |
+|---|---|---|---|
+| S1 | **Pruebas automáticas** | Abrir `pruebas-recorte.html` → Ejecutar pruebas. | «Las 9 pruebas pasan.» |
+| S2 | **Foto de una persona** | Elegir una foto de medio cuerpo → marcar el permiso → Recortar. | Sale la persona sobre cuadros grises, con borde blanco y sombra. El WebP pesa 100 KB o menos. |
+| S3 | **Cabeza y cara** | En el resultado, cambiar a «Cabeza» y a «Solo la cara». | Cambia en menos de 1 s. «Cabeza» incluye el pelo; «Solo la cara», no. |
+| S4 | **Fotograma de video** | Elegir un video, moverlo a otro instante → «Usar este fotograma» → Recortar. | Se recorta ese instante. |
+| S5 | **Sin personas** | Una foto de un paisaje. | «No se encontró ninguna persona en la imagen…» |
+| S6 | **WhatsApp** | Enviar `sticker.webp` a WhatsApp desde una app de stickers (o como archivo). | Se ve sin fondo, 512×512. |
+| S7 | **Safari** | En el iPhone, recortar. | Aviso de que el navegador no crea WebP y descarga en PNG. |
+| S8 | **Sin conexión** | Usar el recorte una vez, desconectar la red y recargar. | Vuelve a funcionar: el modelo quedó guardado. |
+| S9 | **Cambiar de imagen** | Tras recortar, elegir otra foto. | El permiso se desmarca y hay que confirmarlo de nuevo. |
+
 ## 2. Privacidad (obligatoria en cada navegador)
 
 | # | Prueba | Resultado esperado |
@@ -113,3 +127,5 @@ Repite al menos las pruebas 1, 2, 4, 5, 7, 8, 15 y P1 en cada uno:
 | 2026-12-12 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | R1, R3, R8, R9, R14 | Correcto | Versión 1.6.0 (precisión y simetría). Error de los puntos por color: rojo 3–5 mm, amarillo 2,1–2,6 mm, verde 1,6–2,0 mm. Con un video que muestra un solo lado, el relleno por simetría bajó la distancia a la superficie de 1,66 a 1,55 mm (95 %: de 3,29 a 3,02 mm); con la cara entera o dos videos no cambia. Se probaron y descartaron la malla densa (el relieve entre los puntos de la cabeza de prueba es de 0,15 mm, por debajo del ruido) y la votación exigente (sin mejora). |
 | 2026-12-12 | Chromium 156 de escritorio (Windows 11) | R1, R3, R15 (sin Blender) | Correcto | Versión 1.7.0 (sombras de contacto y brillo de la piel). La forma no cambia (dos videos: 0,84 mm; uno que muestra un solo lado: 1,57 mm) y el tiempo tampoco (15 s un video, 27 s dos). Las sombras tardan 0,2 s. El GLB pasa de unos 680 a 780 KB. Se probó también un molde con el mejor fotograma frontal (más peso y contornos ajustados al borde de la imagen) y se descartó: no bajó el error. |
 | | Rostro 3D con videos de una persona real, en un teléfono | R2, R4, R9, R14, R15 | **Pendiente** | Tampoco se ha abierto el GLB en Blender; solo se comprobó su estructura. |
+| 2026-12-13 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | S1, S2, S3, S4, S5, S8 (modelo guardado y copiado al actualizar), S9, 4 | Correcto | Versión 1.8.0 (Recorte y stickers). Con 9 bustos **sintéticos** de forma conocida: coincidencia 0,92 → 0,94 y error medio del borde 19 → 5,4 px tras quitar manchas y afinar. Una foto de 1200 px: 0,9 s; cambiar de parte, menos de 1 s. WebP de 21–29 KB con calidad 92 %. La app principal y Rostro 3D siguen arrancando su detector en el Web Worker. |
+| | Recorte con fotos reales, en Chrome Android y Safari iOS, y el sticker en WhatsApp | S2, S6, S7 | **Pendiente** | |

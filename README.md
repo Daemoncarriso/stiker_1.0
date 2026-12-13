@@ -12,7 +12,8 @@ resultante, el seguimiento se puede exportar como keyframes de posición, escala
 opacidad para animar la misma imagen en CapCut.
 
 Incluye además el módulo **Rostro 3D**, que crea un modelo 3D con textura a partir de un video
-corto de una cara. Ver [Rostro 3D](#rostro-3d).
+corto de una cara (ver [Rostro 3D](#rostro-3d)), y **Recorte y stickers**, que recorta a una
+persona de una foto y crea un sticker para WhatsApp (ver [Recorte y stickers](#recorte-y-stickers)).
 
 > **Tus archivos nunca salen de tu dispositivo.**
 
@@ -168,12 +169,17 @@ faceoverlay/
 ├── rostro3d-motor.js       Rostro 3D: cálculo de la forma, la malla y la textura (Web Worker)
 ├── rostro3d-visor.js       Rostro 3D: visor WebGL
 ├── pruebas-3d.html / .js   Pruebas de Rostro 3D (se abren en el navegador)
+├── recorte.html            Página «Recorte y stickers»
+├── recorte.js              Recorte: elección de la imagen, sticker, descargas
+├── recorte-motor.js        Recorte: modelo de segmentación, afinado del borde y sticker (Web Worker)
+├── pruebas-recorte.html / .js  Pruebas del recorte (se abren en el navegador)
 ├── sw.js                   Service worker (caché para uso sin conexión)
 ├── manifest.json           Manifiesto de la PWA
 ├── .nojekyll               Evita que GitHub Pages procese el sitio con Jekyll
 ├── icons/                  icon.svg, icon-192.png, icon-512.png, icon-maskable-512.png, apple-touch-icon.png
 ├── models/
-│   └── face_landmarker.task             (se descarga con el script)
+│   ├── face_landmarker.task             (se descarga con el script)
+│   └── selfie_multiclass_256x256.tflite (se descarga con el script; solo lo usa «Recorte y stickers»)
 ├── vendor/
 │   ├── mediapipe/                       (se descarga con el script)
 │   │   ├── vision_bundle.mjs
@@ -203,6 +209,7 @@ coincide, el script se detiene sin copiar nada.
 | `@mediapipe/tasks-vision` (JS + WASM) | 1.3.0 | registro oficial de npm |
 | `mp4-muxer` | 5.2.2 | registro oficial de npm |
 | Modelo `face_landmarker.task` | float16 / 1 | `storage.googleapis.com/mediapipe-models` |
+| Modelo `selfie_multiclass_256x256.tflite` (16 MB) | float32 / 1 | `storage.googleapis.com/mediapipe-models` |
 
 Desde la carpeta `faceoverlay/`:
 
@@ -233,7 +240,10 @@ hace falta `curl` y `sha256sum` o `shasum`.
 3. Descarga
    `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`
    a `models/face_landmarker.task`.
-4. Comprueba los hashes SHA-256, que están en la tabla `$Files` de
+4. Descarga
+   `https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite`
+   a `models/selfie_multiclass_256x256.tflite`.
+5. Comprueba los hashes SHA-256, que están al principio de
    `scripts/descargar-dependencias.ps1`.
 
 </details>
@@ -558,10 +568,77 @@ Abre `pruebas-3d.html` y pulsa **Ejecutar pruebas**. Comprueba el motor con una 
 forma conocida, también fusionando dos videos que muestran lados distintos. En la misma página puedes elegir tu `salida_3d.zip` para verificar que el GLB es
 válido, que las imágenes tienen una resolución correcta y que el informe está completo.
 
+## Recorte y stickers
+
+Página aparte (`recorte.html`) que recorta a una persona de una foto o de un fotograma de video y
+crea un sticker para WhatsApp. Igual que el resto de la app, todo ocurre en el dispositivo.
+
+### Cómo se usa
+
+1. Elige una foto, o un video y el fotograma que quieras («Usar este fotograma»).
+2. Confirma que es tu imagen o la de alguien que dio su consentimiento y pulsa **Recortar**.
+3. Elige qué recortar: **Persona entera** (con ropa y accesorios), **Cabeza** (cara, pelo, gafas,
+   gorra…) o **Solo la cara**. Cambiar de opción no vuelve a pasar el modelo: tarda menos de 1 s.
+4. Elige el estilo: borde blanco de 8 px y sombra suave (los dos activados por defecto).
+5. Descarga `sticker.webp` (para WhatsApp), `sticker.png` o `recorte.png` (el recorte a tamaño
+   original, sin borde ni sombra). El `recorte.png` de «Cabeza» o «Solo la cara» sirve como imagen de
+   FaceOverlay.
+
+### Cómo funciona
+
+1. **Modelo.** Usa *Selfie Multiclass* de MediaPipe (`ImageSegmenter`, 256×256, float32, licencia
+   Apache 2.0). Da, para cada píxel, la probabilidad de 6 clases: fondo, pelo, piel del cuerpo, piel de
+   la cara, ropa y accesorios. Corre en la GPU si se puede y, si no, en la CPU, dentro de un Web
+   Worker. La primera vez carga 16 MB; después queda guardado para usarlo sin conexión.
+2. **Qué se recorta.** Persona = todas las clases menos el fondo; Cabeza = pelo + piel de la cara +
+   accesorios; Cara = solo la piel de la cara.
+3. **Manchas sueltas.** Se queda la zona más grande, las que miden al menos el 15 % de ella (otra
+   persona) y las pequeñas que están muy cerca (una mano separada por un hueco). El resto se quita.
+4. **Borde.** La máscara del modelo es de 256 px y, ampliada, queda borrosa. Un filtro guiado la ajusta
+   a los contornos reales de la foto (radio ≈ 1/100 del lado mayor), y los colores del fondo que se
+   cuelan en el borde se reemplazan por los de la persona.
+5. **Sticker.** El recorte se escala para ocupar 464 px dentro de un lienzo de 512×512 (24 px de
+   margen). El borde blanco se dibuja con una transformada de distancia exacta y la sombra es un
+   desenfoque desplazado 4 px hacia abajo.
+6. **WebP ≤ 100 KB.** Se prueba la calidad 92 % y se baja de a poco hasta que pese 100 KB o menos.
+   Safari no sabe crear WebP: en ese caso la página lo avisa y ofrece el PNG.
+
+Requisitos de WhatsApp aplicados (según el repositorio oficial `WhatsApp/stickers`): 512×512 exactos,
+fondo transparente, WebP de 100 KB como máximo y el borde blanco de 8 px que recomiendan.
+
+### Resultados medidos
+
+Con 9 imágenes artificiales de un busto con forma conocida (fondo liso, con objetos y de colores
+parecidos), en un PC con GPU:
+
+| | Coincidencia (IoU) | Error medio del borde |
+|---|---|---|
+| Máscara del modelo, sin tocar | 0,92 | 19 px |
+| Con manchas quitadas y borde afinado | 0,94 | 5,4 px |
+
+Una foto de 1200 px tarda unos 0,9 s en total. **No se ha probado con fotos reales de personas ni en
+un teléfono**: los números de arriba son orientativos.
+
+### Limitaciones
+
+- Está hecho para personas: no recorta animales ni objetos.
+- El pelo suelto, los fondos de colores parecidos a la piel o la ropa y la poca luz empeoran el borde.
+  A veces se cuela un trozo de fondo junto al cuerpo.
+- Google publica que el modelo acierta menos con los tonos de piel más oscuros (68 % de IoU en los
+  tonos 9–10 de la escala Monk, frente a 77 % de media).
+- Si la parte elegida ocupa poco en la foto, se amplía y el sticker sale borroso (la página lo avisa).
+- No hace paquetes de stickers ni el icono de 96×96: eso se hace en una app de stickers.
+
+### Pruebas automáticas
+
+Abre `pruebas-recorte.html` y pulsa **Ejecutar pruebas**. Comprueba la huella del modelo, que el
+recortador arranca, que una imagen sin personas no da recorte, el afinado del borde, el quitado de
+manchas, el grosor del borde blanco, la sombra, el margen y el tamaño del WebP.
+
 ## Licencias de terceros
 
-- **MediaPipe Tasks Vision** y el modelo **Face Landmarker**: Apache License 2.0
-  (`vendor/mediapipe/LICENSE` y `vendor/mediapipe/NOTICE`).
+- **MediaPipe Tasks Vision** y los modelos **Face Landmarker** y **Selfie Multiclass**: Apache License
+  2.0 (`vendor/mediapipe/LICENSE` y `vendor/mediapipe/NOTICE`).
 - **mp4-muxer**: MIT (`vendor/mp4-muxer/LICENSE`).
 
 ## Pruebas

@@ -393,3 +393,16 @@ main > p:has(> .back-link) { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+/* ---------------------------------------------------------------- Recorte y stickers */
+.cut-photo { margin: 1rem 0 0; }
+.cut-photo canvas { display: block; width: 100%; max-height: 60vh; object-fit: contain; border-radius: 12px; background: var(--surface-2); }
+.sticker-figure { margin: 0 0 1rem; text-align: center; }
+.sticker-canvas {
+  display: block; width: min(100%, 512px); aspect-ratio: 1; margin: 0 auto; border-radius: 12px;
+  background-color: #fff;
+  background-image: linear-gradient(45deg, #d5d5d5 25%, transparent 25%), linear-gradient(-45deg, #d5d5d5 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #d5d5d5 75%), linear-gradient(-45deg, transparent 75%, #d5d5d5 75%);
+  background-size: 24px 24px; background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+}
+.sticker-figure figcaption { margin-top: 0.4rem; color: var(--text-muted); font-size: 0.9rem; }

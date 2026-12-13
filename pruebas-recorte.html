@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- La misma política de seguridad estricta que index.html. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Pruebas de Recorte · FaceOverlay</title>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="pruebas-recorte.js"></script>
+</head>
+<body>
+  <header class="app-header"><div class="brand"><img src="icons/icon.svg" alt="" width="36" height="36"><span class="brand-name">Pruebas de Recorte</span></div></header>
+  <main id="main">
+    <p><a class="back-link" href="recorte.html">← Volver a Recorte y stickers</a></p>
+    <section class="card" aria-labelledby="h-engine">
+      <h1 id="h-engine">Motor del recorte</h1>
+      <p class="hint">Comprueba el modelo, el recortador y cada paso del sticker con imágenes artificiales de forma conocida. No usa fotos de nadie.</p>
+      <div class="actions"><button id="run-engine" class="btn btn-primary" type="button">Ejecutar pruebas</button></div>
+      <div id="engine-summary" class="msg" role="status" hidden></div>
+      <ul id="engine-list"></ul>
+    </section>
+  </main>
+</body>
+</html>

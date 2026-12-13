@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- La misma política de seguridad estricta que index.html. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="Recorta a una persona de una foto o de un fotograma de video y crea un sticker, en tu propio dispositivo.">
+  <meta name="theme-color" content="#0e7490">
+  <meta name="color-scheme" content="light dark">
+  <title>Recorte y stickers · FaceOverlay</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="recorte.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Saltar al contenido</a>
+
+  <header class="app-header">
+    <div class="brand">
+      <img src="icons/icon.svg" alt="" width="36" height="36">
+      <span class="brand-name">Recorte y stickers</span>
+    </div>
+    <p class="privacy-badge" role="note">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      <span>Tus archivos nunca salen de tu dispositivo</span>
+    </p>
+  </header>
+
+  <main id="main">
+    <p><a class="back-link" href="./">← Volver a FaceOverlay</a></p>
+    <p id="engine-status" class="engine-status" role="status" aria-live="polite">Preparando el recortador (la primera vez carga un modelo de 16 MB)…</p>
+    <noscript><p class="msg msg-error">Esta página necesita JavaScript activado.</p></noscript>
+    <div id="boot-error" class="boot-error-wrap"><div class="msg msg-error">
+      <p><strong>La página no terminó de cargar.</strong> Ábrela desde su dirección de GitHub Pages (no con doble clic) y comprueba que subiste <code>recorte.js</code>, <code>recorte-motor.js</code> y <code>models/selfie_multiclass_256x256.tflite</code>.</p>
+    </div></div>
+
+    <!-- 1. IMAGEN -->
+    <section id="sec-pick" class="step card" aria-labelledby="h-pick">
+      <h2 id="h-pick" tabindex="-1">1. Elige una foto o un video</h2>
+      <p class="hint">De un video se usa el fotograma que elijas. Sale mejor con la persona entera dentro de la imagen, buena luz y un fondo que se distinga de ella.</p>
+      <input id="file-input" class="file-input" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/*,video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov">
+      <label id="file-pick" for="file-input" class="file-label">
+        <span class="btn btn-primary btn-block">Elegir foto o video</span>
+        <span class="file-meta">JPG, PNG o WebP · MP4, MOV o WebM</span>
+      </label>
+      <div id="video-box" class="video-preview" hidden>
+        <video id="video-el" controls playsinline muted preload="metadata" aria-label="Video elegido. Detenlo en el fotograma que quieras recortar."></video>
+        <p class="hint">Detén el video en el fotograma que quieras y pulsa el botón.</p>
+        <div class="actions"><button id="use-frame" class="btn" type="button">Usar este fotograma</button></div>
+      </div>
+      <figure id="photo-box" class="cut-photo" hidden>
+        <canvas id="photo" role="img" aria-label="Imagen elegida"></canvas>
+      </figure>
+      <div id="pick-msg" class="msg" role="status" aria-live="polite" hidden></div>
+    </section>
+
+    <!-- 2. CONFIRMAR -->
+    <section id="sec-run" class="step card" aria-labelledby="h-run" hidden>
+      <h2 id="h-run" tabindex="-1">2. Confirma y recorta</h2>
+      <fieldset class="consent">
+        <legend class="visually-hidden">Confirmación obligatoria</legend>
+        <label class="check"><input type="checkbox" id="c-own" required><span>La persona de la imagen soy yo o me dio su <strong>permiso</strong> para hacer un sticker con su imagen, y no lo usaré para burlarme de nadie, engañar ni acosar.</span></label>
+      </fieldset>
+      <div class="actions"><button id="start" class="btn btn-primary" type="button" disabled>Recortar</button></div>
+      <p id="run-detail" class="progress-detail" role="status" aria-live="polite"></p>
+      <div id="run-msg" class="msg" role="alert" hidden></div>
+    </section>
+
+    <!-- 3. RESULTADO -->
+    <section id="sec-result" class="step card" aria-labelledby="h-result" hidden>
+      <h2 id="h-result" tabindex="-1">3. Tu sticker</h2>
+      <div id="result-msg" class="msg" role="status" hidden></div>
+      <figure class="sticker-figure">
+        <canvas id="sticker" class="sticker-canvas" width="512" height="512" role="img" aria-label="Sticker recortado sobre fondo de cuadros"></canvas>
+        <figcaption>Los cuadros grises indican lo transparente.</figcaption>
+      </figure>
+      <fieldset class="options">
+        <legend>Qué recortar</legend>
+        <label class="check"><input type="radio" name="part" value="person" checked><span><strong>Persona entera</strong> — con ropa y accesorios.</span></label>
+        <label class="check"><input type="radio" name="part" value="head"><span><strong>Cabeza</strong> — cara, pelo y accesorios (gafas, gorra…).</span></label>
+        <label class="check"><input type="radio" name="part" value="face"><span><strong>Solo la cara</strong> — sin pelo.</span></label>
+      </fieldset>
+      <fieldset class="options">
+        <legend>Estilo</legend>
+        <label class="check"><input type="checkbox" id="o-stroke" checked><span>Borde blanco de 8 px (lo que recomienda WhatsApp)</span></label>
+        <label class="check"><input type="checkbox" id="o-shadow" checked><span>Sombra suave</span></label>
+      </fieldset>
+      <dl id="result-info" class="info-list"></dl>
+      <div class="actions actions-stack">
+        <a id="dl-webp" class="btn btn-primary btn-block" href="#" download="sticker.webp">Descargar sticker (WebP)</a>
+        <button id="share" class="btn btn-block" type="button" hidden>Compartir o guardar</button>
+      </div>
+      <p class="hint files-hint">Otros formatos:</p>
+      <div class="file-links">
+        <a id="dl-png" class="btn btn-small" href="#" download="sticker.png">sticker.png (512×512)</a>
+        <a id="dl-cut" class="btn btn-small" href="#" download="recorte.png">recorte.png (tamaño original)</a>
+      </div>
+      <div class="actions"><button id="restart" class="btn" type="button">Recortar otra imagen</button></div>
+    </section>
+
+    <details class="card about">
+      <summary>Qué puede y qué no puede hacer</summary>
+      <ul>
+        <li>Usa el modelo «Selfie Multiclass» de Google (MediaPipe, licencia Apache 2.0), que separa en cada píxel fondo, pelo, piel del cuerpo, piel de la cara, ropa y accesorios. El borde se afina después con la propia foto.</li>
+        <li>Está hecho para personas. No recorta animales ni objetos, y un dibujo puede salir mal.</li>
+        <li>El pelo suelto, los fondos con colores parecidos a la piel o la ropa y la poca luz empeoran el borde. Google indica en la ficha del modelo que es algo menos preciso con pieles muy oscuras (68 % de acierto frente a 77 % de media en su evaluación).</li>
+        <li>Si hay varias personas, se quedan todas las que tengan un tamaño parecido.</li>
+        <li>No reconoce a nadie: solo separa a las personas del fondo.</li>
+        <li>WhatsApp pide stickers de 512×512 en WebP de hasta 100 KB. En iPhone, Safari puede no saber crear WebP; entonces usa el PNG.</li>
+        <li>Todo se calcula en tu dispositivo. Las imágenes solo existen en la memoria de esta pestaña hasta que las descargas.</li>
+      </ul>
+    </details>
+  </main>
+
+  <footer class="app-footer"><p>Uso responsable: solo con tu imagen o la de personas que dieron su consentimiento.</p></footer>
+</body>
+</html>

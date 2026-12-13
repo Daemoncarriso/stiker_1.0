@@ -390,7 +390,10 @@ export function createEngine() {
 
 /* ------------------------------------------------------------------ modo Worker */
 
-const IS_WORKER = typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope;
+// Solo cuando este archivo es el propio Worker: otro Worker (el del recorte) también lo importa
+// para usar installNetworkGuard y ASSETS, y no debe recibir estos mensajes.
+const IS_WORKER = typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope
+  && new URL(import.meta.url).pathname === new URL(globalThis.location.href).pathname;
 
 if (IS_WORKER) {
   installNetworkGuard(globalThis);
