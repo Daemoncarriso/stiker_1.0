@@ -111,13 +111,36 @@ async function engineTests() {
       const eye = bright(fused.texture, 386); const other = bright(fused.texture, 159);
       assert(eye > 0.75 * other, `el ojo tapado quedó oscuro (${Math.round(eye)} frente a ${Math.round(other)})`);
     }],
+    ['La precisión señala el lado que no se ve y lo completa con el otro', async () => {
+      const side = [[-12, 0], [-34, 0], [-28, 5], [-20, -5], [-6, 4], [-26, -2]].map(([y, p]) => syntheticView(truth, canonical, y, p));
+      const one = reconstruct({ views: side, mainIndex: 0, canonical, textureSize: 512 });
+      assert(one.confidence.length === one.positions.length / 3 && one.confidence.every((c) => c >= 0 && c <= 1), 'falta la confianza de algún vértice');
+      const [left, right] = [3, 4].map((z) => one.confidenceByZone[z]);
+      assert(Math.abs(left - right) > 0.15, `las dos mejillas salen igual de medidas (${left.toFixed(2)} y ${right.toFixed(2)})`);
+      assert(one.symmetryShare > 0.03, 'no se completó nada con el otro lado');
+      assert(r.symmetryShare < one.symmetryShare, 'con la cara entera también se rellena por simetría');
+      const s = one.confidenceShares;
+      return `mejillas ${Math.round(left * 100)} y ${Math.round(right * 100)} %; ${Math.round(one.symmetryShare * 100)} % completado por simetría; verde ${Math.round(s.firm * 100)} %, rojo ${Math.round(s.estimated * 100)} %`;
+    }],
+    ['Las cavidades quedan en sombra y la zona T brilla más', async () => {
+      const at = (A, ids) => median(ids.map((i) => A[i]));
+      const hollow = at(r.ao, [133, 362, 98, 327, 61, 291]); const open = at(r.ao, [1, 10, 151, 50, 280]);
+      assert(r.ao.every((v) => v >= 0 && v <= 1), 'sombras fuera de 0–1');
+      assert(open - hollow > 0.08, `las cavidades no se oscurecen (${hollow.toFixed(2)} frente a ${open.toFixed(2)})`);
+      const tz = at(r.roughness, [1, 4, 151]); const cheek = at(r.roughness, [50, 280]);
+      assert(tz < cheek, 'la nariz y la frente deberían brillar más que las mejillas');
+      return `luz en cavidades ${Math.round(hollow * 100)} % y al aire ${Math.round(open * 100)} %; rugosidad ${tz.toFixed(2)} (zona T) y ${cheek.toFixed(2)} (mejillas)`;
+    }],
     ['face_mesh.glb se crea y es válido', async () => {
       const c = document.createElement('canvas'); c.width = c.height = r.texture.size;
       c.getContext('2d').putImageData(new ImageData(r.texture.data, r.texture.size, r.texture.size), 0, 0);
       const blob = await new Promise((ok) => c.toBlob(ok, 'image/png'));
       const image = new Uint8Array(await blob.arrayBuffer());
-      glb = buildGlb({ ...r, image, mime: 'image/png', relief: image });
-      const g = validateGlb(glb); assert(g.relief, 'falta el relieve fino');
+      const o = document.createElement('canvas'); o.width = o.height = r.orm.size;
+      o.getContext('2d').putImageData(new ImageData(r.orm.data, r.orm.size, r.orm.size), 0, 0);
+      const ormImage = new Uint8Array(await (await new Promise((ok) => o.toBlob(ok, 'image/png'))).arrayBuffer());
+      glb = buildGlb({ ...r, image, mime: 'image/png', relief: image, ormImage });
+      const g = validateGlb(glb); assert(g.relief, 'falta el relieve fino'); assert(g.orm, 'faltan las sombras de contacto y el brillo');
       assert(g.vertices > N_LM && g.triangles > 898, 'la malla no está densificada');
       return `${g.vertices} vértices, ${g.triangles} triángulos`;
     }],

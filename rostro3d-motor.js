@@ -272,10 +272,10 @@ export class Subdivider {
     this.count = count;
   }
 
-  /** Interpolación lineal (UV, pesos, colores…). */
-  linear(A, dim) {
+  /** Interpolación lineal (UV, pesos, colores…). from: nivel del que parten los datos. */
+  linear(A, dim, from = 0) {
     let cur = A;
-    for (const L of this.levels) {
+    for (const L of this.levels.slice(from)) {
       const out = new Float64Array(L.total * dim);
       out.set(cur.subarray ? cur.subarray(0, L.n * dim) : cur);
       for (const e of L.edges) for (let c = 0; c < dim; c++) out[e.id * dim + c] = (cur[e.a * dim + c] + cur[e.b * dim + c]) / 2;
@@ -495,6 +495,27 @@ function facing(X, N, pose) {
   return out;
 }
 
+/** Autovalor más pequeño de una matriz simétrica 3×3 (fórmula trigonométrica). */
+function minEigen3(A) {
+  const a = A[0]; const b = A[1]; const c = A[2]; const d = A[4]; const e = A[5]; const f = A[8];
+  const p1 = b * b + c * c + e * e; const q = (a + d + f) / 3;
+  if (p1 < 1e-18) return Math.min(a, d, f);
+  const p = Math.sqrt(((a - q) ** 2 + (d - q) ** 2 + (f - q) ** 2 + 2 * p1) / 6);
+  const B = [(a - q) / p, b / p, c / p, (d - q) / p, e / p, (f - q) / p];
+  const det = B[0] * (B[3] * B[5] - B[4] * B[4]) - B[1] * (B[1] * B[5] - B[4] * B[2]) + B[2] * (B[1] * B[4] - B[3] * B[2]);
+  return q + 2 * p * Math.cos(Math.acos(clamp(det / 2, -1, 1)) / 3 + 2 * Math.PI / 3);
+}
+
+/**
+ * Cuánto fijan las cámaras de un video cada punto en su dirección más débil: 0 si el punto sale de
+ * la cara promedio (por ejemplo, la profundidad cuando la cabeza no gira), 1 si queda bien medido.
+ */
+export function rayConfidence(info, trust = null) {
+  const lp = RAY_FULL / 0.45 ** 2;
+  return Float64Array.from({ length: N_LM }, (_, i) => { const l = Math.max(0, minEigen3(info.subarray(i * 9, i * 9 + 9))); return (l / (l + lp)) * (trust ? trust[i] : 1); });
+}
+const RAY_FULL = 4; // información que cuenta como «bien medido», en veces la de la cara promedio
+
 /* =================================================================== análisis y selección */
 
 const dist3 = (P, a, b) => Math.hypot(P[a * 3] - P[b * 3], P[a * 3 + 1] - P[b * 3 + 1], P[a * 3 + 2] - P[b * 3 + 2]);
@@ -642,6 +663,7 @@ export function selectFrames(frames, canonical, { maxGeometry = 20, maxTexture =
   };
   const geometry = spread(maxGeometry, 7, 8, 0.35);
   const texture = spread(maxTexture, 16, 16, 0.45).filter((f, i) => i === 0 || Math.hypot(f.yaw - main.yaw, f.pitch - main.pitch) > 5);
+
   return {
     counts, geometry, texture, main,
     segment: { start: best.start, end: best.end },
@@ -976,7 +998,7 @@ export function shapeDistance(A, B) {
  * mueve hacia dentro y hacia fuera; a la profundidad correcta, el parche de piel se ve igual desde
  * todos los ángulos. Cada fila de la matriz de votos es un punto y cada columna, una profundidad;
  * los videos suman sus votos en la misma matriz. Donde la piel es lisa no hay votos claros y manda
- * la suavidad con los vecinos.
+ * la suavidad con los vecinos. En la última pasada se anota qué videos confirman cada punto.
  */
 export function voteDepth(views, canonical, shape, passes, movePoses, onProgress = () => {}) {
   const sub = new Subdivider(canonical.faces, N_LM, 1);
@@ -986,8 +1008,9 @@ export function voteDepth(views, canonical, shape, passes, movePoses, onProgress
   let X = Float64Array.from(shape.positions);
   let poses = shape.poses.slice(); const { cams } = shape;
   const half = 3; const m = (2 * half + 1) ** 2;
-  let voted = 0;
+  let voted = 0; const support = new Float64Array(sub.count * ids.length);
   passes.forEach((ps, pi) => {
+    const last = pi === passes.length - 1;
     const S = sub.smooth(X); const N = vertexNormals(S, F);
     const img = new Map(use.map((k) => [k, blurGray(views[k].gray.data, views[k].gray.w, views[k].gray.h, ps.blur)]));
     const see = new Map(use.map((k) => {
@@ -1021,35 +1044,41 @@ export function voteDepth(views, canonical, shape, passes, movePoses, onProgress
       const n = [N[i * 3], N[i * 3 + 1], N[i * 3 + 2]]; const l = Math.hypot(n[0], n[2]) || 1;
       const e1 = [n[2] / l, 0, -n[0] / l]; const e2 = [n[1] * e1[2], n[2] * e1[0] - n[0] * e1[2], -n[1] * e1[0]];
       const pairs = [];
-      for (const id of ids) {
+      ids.forEach((id, gi) => {
         const mine = use.filter((k) => views[k].video === id && see.get(k)[i] > 0.4);
-        if (mine.length < 2) continue;
+        if (mine.length < 2) return;
         const ref = mine.reduce((p, k) => (see.get(k)[i] * (0.6 + 0.4 * views[k].quality) > see.get(p)[i] * (0.6 + 0.4 * views[p].quality) ? k : p));
         const dir = (k) => { const c = center.get(k); const d = [c[0] - S[i * 3], c[1] - S[i * 3 + 1], c[2] - S[i * 3 + 2]]; const h = Math.hypot(...d); return d.map((v) => v / h); };
         const r = dir(ref); const others = [];
         for (const k of mine) { if (k === ref) continue; const d = dir(k); const sin = Math.sqrt(Math.max(0, 1 - (r[0] * d[0] + r[1] * d[1] + r[2] * d[2]) ** 2)); if (sin > 0.08) others.push([k, see.get(k)[i] * Math.min(1, sin / 0.3)]); }
-        if (others.length) pairs.push([ref, others.sort((p, q) => q[1] - p[1]).slice(0, 6)]);
-      }
+        if (others.length) pairs.push([ref, others.sort((p, q) => q[1] - p[1]).slice(0, 6), gi]);
+      });
       if (!pairs.length) continue;
       const total = pairs.reduce((s, [, os]) => s + os.reduce((q, [, w]) => q + w, 0), 0);
-      for (let d = 0; d < D; d++) {
-        const off = (d - mid) * ps.step; let j = 0;
-        for (let u = -half; u <= half; u++) for (let v = -half; v <= half; v++) { for (let c = 0; c < 3; c++) P[j * 3 + c] = S[i * 3 + c] + off * n[c] + ps.gap * (u * e1[c] + v * e2[c]); j++; }
-        for (const [ref, others] of pairs) {
+      const own = new Float64Array(D);
+      for (const [ref, others, gi] of pairs) {
+        own.fill(0); const gw = others.reduce((q, [, w]) => q + w, 0);
+        for (let d = 0; d < D; d++) {
+          const off = (d - mid) * ps.step; let j = 0;
+          for (let u = -half; u <= half; u++) for (let v = -half; v <= half; v++) { for (let c = 0; c < 3; c++) P[j * 3 + c] = S[i * 3 + c] + off * n[c] + ps.gap * (u * e1[c] + v * e2[c]); j++; }
           if (!read(ref, P, a)) continue;
-          for (const [k, w] of others) { if (!read(k, P, b)) continue; let ncc = 0; for (let q = 0; q < m; q++) ncc += a[q] * b[q]; votes[i * D + d] += w * Math.max(0, ncc - 0.5) * 2; }
+          for (const [k, w] of others) { if (!read(k, P, b)) continue; let ncc = 0; for (let q = 0; q < m; q++) ncc += a[q] * b[q]; own[d] += w * Math.max(0, ncc - 0.5) * 2; }
         }
+        // Un video «confirma» el punto si sus propios votos marcan una profundidad clara.
+        let gt = 0; let gm = 0;
+        for (let d = 0; d < D; d++) { votes[i * D + d] += own[d]; gt = Math.max(gt, own[d] / gw); gm += own[d] / gw / D; }
+        if (last && gt > 0.25 && gt - gm > 0.03) support[i * ids.length + gi] = Math.min(1, gw);
       }
       let top = 0; let mean = 0;
       for (let d = 0; d < D; d++) { votes[i * D + d] /= total; top = Math.max(top, votes[i * D + d]); mean += votes[i * D + d] / D; }
       conf[i] = Math.min(1, total / 2) * (top > 0.25 ? 1 : 0); if (conf[i] && top - mean > 0.03) voted++;
     }
     // Profundidad de cada punto: votos + suavidad con los vecinos + no alejarse sin motivo.
-    const u = new Float64Array(sub.count);
+    const u = new Float64Array(sub.count); const val = new Float64Array(D);
     for (let it = 0; it < 60; it++) {
       for (let i = 0; i < sub.count; i++) {
         let avg = 0; for (const j of nb[i]) avg += u[j] / nb[i].length;
-        let best = 0; let bs = -Infinity; const val = new Float64Array(D);
+        let best = 0; let bs = -Infinity;
         for (let d = 0; d < D; d++) { const x = (d - mid) * ps.step; val[d] = conf[i] * votes[i * D + d] - 10 * (x - avg) ** 2 - 0.15 * x * x; if (val[d] > bs) { bs = val[d]; best = d; } }
         let x = (best - mid) * ps.step;
         if (best > 0 && best < D - 1) { const den = val[best - 1] - 2 * val[best] + val[best + 1]; if (den < -1e-9) x += ps.step * clamp(0.5 * (val[best - 1] - val[best + 1]) / den, -0.5, 0.5); }
@@ -1059,6 +1088,7 @@ export function voteDepth(views, canonical, shape, passes, movePoses, onProgress
     const Y = new Float64Array(N_LM * 3);
     for (let i = 0; i < N_LM * 3; i++) Y[i] = X[i] + u[Math.floor(i / 3)] * N[i];
     const g = similarity(Y, canonical.positions); X = movePoints(Y, g);
+
     const NX = vertexNormals(X, canonical.faces);
     poses = poses.map((p, k) => {
       const q = movePose(p, g);
@@ -1068,7 +1098,7 @@ export function voteDepth(views, canonical, shape, passes, movePoses, onProgress
       return refinePose(X, views[k].P, w, q, cams[k], 0.08 * cams[k].f / q.t[2], 6);
     });
   });
-  return { ...shape, positions: X, poses, voted: voted / (passes.length * sub.count) };
+  return { ...shape, positions: X, poses, voted: voted / (passes.length * sub.count), support, supportIds: ids };
 }
 /**
  * Votación en tres pasadas, de gruesa a fina, y dos rondas más en las que las cámaras se reajustan
@@ -1094,7 +1124,7 @@ function refineSurface(shape, canonical, onProgress) {
 /** Resuelve cada video por separado, superpone los modelos y afina la superficie con todos a la vez. */
 export function fuseVideos(views, canonical, onProgress = () => {}) {
   const ids = Array.from(new Set(views.map((v) => v.video)));
-  if (ids.length < 2) { const s = solveWithImages(views, canonical, (p) => onProgress(0.45 * p)); return { ...refineSurface(s, canonical, (p) => onProgress(0.45 + 0.55 * p)), focals: [s.focal], differences: [], shapes: [s] }; }
+  if (ids.length < 2) { const s = solveWithImages(views, canonical, (p) => onProgress(0.45 * p)); s.rays = new Map([[ids[0], rayConfidence(s.info)]]); return { ...refineSurface(s, canonical, (p) => onProgress(0.45 + 0.55 * p)), focals: [s.focal], differences: [], shapes: [s] }; }
   const rows = ids.map((id) => views.map((v, k) => k).filter((k) => views[k].video === id));
   let done = 0;
   const shapes = rows.map((row) => {
@@ -1113,9 +1143,55 @@ export function fuseVideos(views, canonical, onProgress = () => {}) {
     cams[k] = shapes[v].cams[j];
     poses[k] = movePose(shapes[v].poses[j], fused.transforms[v]);
   }));
-  const start = { positions: fused.positions, poses, cams, prior, views: all, residual: Math.max(...shapes.map((s) => s.residual)) };
+  const rays = new Map(ids.map((id, v) => [id, rayConfidence(shapes[v].info, fused.trust[v])]));
+  const start = { positions: fused.positions, poses, cams, prior, views: all, rays, residual: Math.max(...shapes.map((s) => s.residual)) };
   const shape = refineSurface(start, canonical, (p) => onProgress(0.42 + 0.58 * p));
   return { ...shape, views: all, matched: shapes.reduce((a, s) => a + s.matched, 0), focal: shapes[0].focal, focals: shapes.map((s) => s.focal), differences, shapes, fused: fused.positions };
+}
+
+/**
+ * Confianza de cada punto de la malla subdividida una vez (0–1). Cada video aporta hasta dos
+ * pruebas: sus cámaras fijan el punto (rayos) y sus fotogramas confirman la profundidad comparando
+ * la piel (votos). Dos pruebas, del mismo video o de dos, dan 1; una, 0,5; ninguna, 0: el punto
+ * sale de la cara promedio.
+ */
+function confidenceOf(shape, sub1) {
+  const out = new Float64Array(sub1.count); const ids = shape.supportIds || [];
+  for (const [id, ray] of shape.rays) {
+    const r1 = sub1.linear(ray, 1); const g = ids.indexOf(id);
+    for (let i = 0; i < sub1.count; i++) out[i] += r1[i] + (g >= 0 ? shape.support[i * ids.length + g] : 0);
+  }
+  // Se suaviza con los vecinos: lo que interesa son zonas, no puntos sueltos.
+  return smoothOver(out.map((v) => clamp(v / 2, 0, 1)), neighborsOf(sub1.faces, sub1.count), 1, 4);
+}
+
+/** Pareja simétrica de cada punto (su reflejo izquierda-derecha en la malla canónica). */
+function mirrorPairs(canonical) {
+  const P = canonical.positions;
+  return Int32Array.from({ length: N_LM }, (_, i) => {
+    let b = i; let bd = Infinity;
+    for (let j = 0; j < N_LM; j++) { const e = (P[j * 3] + P[i * 3]) ** 2 + (P[j * 3 + 1] - P[i * 3 + 1]) ** 2 + (P[j * 3 + 2] - P[i * 3 + 2]) ** 2; if (e < bd) { bd = e; b = j; } }
+    return b;
+  });
+}
+
+/**
+ * Completa con la otra mitad de la cara los puntos que no se pudieron medir y cuya pareja
+ * simétrica sí. Ninguna cara es del todo simétrica (1 o 2 mm de diferencia), pero se parece más a
+ * su propio reflejo que a una cara promedio. conf: confianza de cada uno de los 468 puntos.
+ */
+export function borrowSymmetric(X, conf, canonical, nb) {
+  const pair = mirrorPairs(canonical);
+  const Mi = new Float64Array(N_LM * 3);
+  for (let i = 0; i < N_LM; i++) { const j = pair[i]; Mi[i * 3] = -X[j * 3]; Mi[i * 3 + 1] = X[j * 3 + 1]; Mi[i * 3 + 2] = X[j * 3 + 2]; }
+  // El plano de simetría se ajusta con los puntos bien medidos en los dos lados.
+  const both = Float64Array.from({ length: N_LM }, (_, i) => conf[i] * conf[pair[i]] + 1e-3);
+  const R = movePoints(Mi, similarity(Mi, X, both));
+  let b = Float64Array.from({ length: N_LM }, (_, i) => smoothstep(0.1, 0.4, conf[pair[i]] - conf[i]) * (1 - smoothstep(0.2, 0.6, conf[i])));
+  for (let it = 0; it < 2; it++) b = b.map((v, i) => 0.5 * v + 0.5 * nb[i].reduce((a, j) => a + b[j], 0) / nb[i].length);
+  const Y = Float64Array.from(X); let moved = 0;
+  for (let i = 0; i < N_LM; i++) { if (b[i] > 0.5) moved++; for (let c = 0; c < 3; c++) Y[i * 3 + c] += b[i] * (R[i * 3 + c] - X[i * 3 + c]); }
+  return { positions: Y, share: moved / N_LM };
 }
 
 /* =================================================================== rasterizado */
@@ -1138,9 +1214,8 @@ function rasterTriangle(ax, ay, bx, by, cx, cy, W, H, cb) {
   }
 }
 
-/** Visibilidad por vértice con un búfer de profundidad (p. ej. la nariz tapa la mejilla). */
-function occlusion(px, Z, F, box) {
-  const S = 200;
+/** Visibilidad por vértice con un búfer de profundidad (p. ej. la nariz tapa la mejilla). tol: en unidades de Z. */
+function occlusion(px, Z, F, box, S = 200, tol = 0.7) {
   const k = S / Math.max(box[2] - box[0], box[3] - box[1]);
   const buf = new Float32Array(S * S).fill(Infinity);
   const n = Z.length;
@@ -1156,9 +1231,85 @@ function occlusion(px, Z, F, box) {
   const vis = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const x = clamp(Math.floor(q[i * 2]), 0, S - 1); const y = clamp(Math.floor(q[i * 2 + 1]), 0, S - 1);
-    vis[i] = Z[i] <= buf[y * S + x] + 0.7 ? 1 : 0;
+    vis[i] = Z[i] <= buf[y * S + x] + tol ? 1 : 0;
   }
   return vis;
+}
+
+/* =================================================================== luz: sombras de contacto y brillo */
+
+/**
+ * Sombras de contacto (oclusión ambiental) de cada vértice. Desde 40 direcciones del lado de la cara
+ * se mira qué vértices quedan a la vista con un búfer de profundidad: un vértice en una cavidad
+ * (cuenca del ojo, fosa nasal, comisura, bajo la nariz) recibe luz de menos direcciones.
+ * 1: al aire; 0: cerrado del todo.
+ */
+export function ambientOcclusion(X, N, F, dirs = 40) {
+  const n = X.length / 3; const sum = new Float64Array(n); const wsum = new Float64Array(n);
+  const px = new Float64Array(n * 2); const Z = new Float64Array(n);
+  const lim = 1 - Math.cos(80 * Math.PI / 180);
+  for (let k = 0; k < dirs; k++) {
+    const t = (k + 0.5) / dirs; const ct = 1 - t * lim; const st = Math.sqrt(1 - ct * ct); const ph = k * 2.399963; // espiral de Fibonacci
+    const d = [st * Math.cos(ph), st * Math.sin(ph), ct];
+    const a = Math.abs(d[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    const u = [a[1] * d[2] - a[2] * d[1], a[2] * d[0] - a[0] * d[2], a[0] * d[1] - a[1] * d[0]]; const ul = Math.hypot(...u); for (let c = 0; c < 3; c++) u[c] /= ul;
+    const v = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+    const box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < n; i++) {
+      const x = X[i * 3]; const y = X[i * 3 + 1]; const z = X[i * 3 + 2];
+      px[i * 2] = u[0] * x + u[1] * y + u[2] * z; px[i * 2 + 1] = v[0] * x + v[1] * y + v[2] * z; Z[i] = -(d[0] * x + d[1] * y + d[2] * z);
+      box[0] = Math.min(box[0], px[i * 2]); box[1] = Math.min(box[1], px[i * 2 + 1]); box[2] = Math.max(box[2], px[i * 2]); box[3] = Math.max(box[3], px[i * 2 + 1]);
+    }
+    const vis = occlusion(px, Z, F, box, 160, 0.15);
+    for (let i = 0; i < n; i++) { const w = Math.max(0, N[i * 3] * d[0] + N[i * 3 + 1] * d[1] + N[i * 3 + 2] * d[2]); sum[i] += w * vis[i]; wsum[i] += w; }
+  }
+  // Pliegues finos (párpado, comisura, aleta de la nariz): la curvatura cóncava también apaga la luz.
+  const nb = neighborsOf(F, n);
+  const ao = Float64Array.from(sum, (s, i) => {
+    const horizon = wsum[i] > 1e-6 ? s / wsum[i] : 1;
+    let m0 = 0; let m1 = 0; let m2 = 0; let len = 0;
+    for (const j of nb[i]) { m0 += X[j * 3] - X[i * 3]; m1 += X[j * 3 + 1] - X[i * 3 + 1]; m2 += X[j * 3 + 2] - X[i * 3 + 2]; len += Math.hypot(X[j * 3] - X[i * 3], X[j * 3 + 1] - X[i * 3 + 1], X[j * 3 + 2] - X[i * 3 + 2]); }
+    const k = nb[i].length || 1; const L = len / k || 1;
+    const bend = (m0 * N[i * 3] + m1 * N[i * 3 + 1] + m2 * N[i * 3 + 2]) / k / (L * L); // > 0: hundido
+    const t = clamp((bend - 0.1) / 0.9, 0, 1);
+    return Math.max(0.25, horizon * horizon * (1 - 0.35 * t * t * (3 - 2 * t)));
+  });
+  return Float32Array.from(smoothOver(ao, nb, 1, 2));
+}
+
+/**
+ * Rugosidad de la piel por zonas (0 brillante, 1 mate), para los 468 puntos: la zona T (frente,
+ * nariz y mentón) brilla más que las mejillas; los labios y los ojos, más todavía.
+ */
+export function skinRoughness(canonical) {
+  const zone = zoneOf(canonical); const X = canonical.positions;
+  const lips = new Set([...REGIONS.lipsOuter, ...REGIONS.lipsInner]); const eyes = new Set([...REGIONS.eyeR, ...REGIONS.eyeL]);
+  let r = Float64Array.from({ length: N_LM }, (_, i) => {
+    if (eyes.has(i)) return 0.3;
+    if (lips.has(i)) return 0.38;
+    const x = Math.abs(X[i * 3]);
+    return [x < 2.2 ? 0.46 : 0.56, 0.52, 0.44, 0.62, 0.62, x < 2 ? 0.5 : 0.6][zone[i]];
+  });
+  r = smoothOver(r, neighborsOf(canonical.faces, N_LM), 1, 2, 0.6);
+  return r;
+}
+
+/**
+ * Textura ORM de glTF: R = sombras de contacto, G = rugosidad, B = metal (0). Así cualquier visor
+ * (Blender, three.js…) dibuja las cavidades y el brillo igual que el visor de la app.
+ */
+export function ormTexture(uvs, faces, ao, rough, size = 512) {
+  const tex = new Uint8ClampedArray(size * size * 4);
+  for (let t = 0; t < faces.length; t += 3) {
+    const [a, b, c] = [faces[t], faces[t + 1], faces[t + 2]];
+    rasterTriangle(uvs[a * 2] * size, uvs[a * 2 + 1] * size, uvs[b * 2] * size, uvs[b * 2 + 1] * size, uvs[c * 2] * size, uvs[c * 2 + 1] * size, size, size, (x, y, wa, wb, wc) => {
+      const p = (y * size + x) * 4;
+      tex[p] = 255 * (wa * ao[a] + wb * ao[b] + wc * ao[c]); tex[p + 1] = 255 * (wa * rough[a] + wb * rough[b] + wc * rough[c]); tex[p + 2] = 0; tex[p + 3] = 255;
+    });
+  }
+  padTexture(tex, size, 6);
+  for (let p = 0; p < tex.length; p += 4) if (!tex[p + 3]) { tex[p] = 255; tex[p + 1] = 150; tex[p + 3] = 255; }
+  return { data: tex, size };
 }
 
 /* =================================================================== textura */
@@ -1590,6 +1741,7 @@ function detailMap(tex, size, mask, S, eachTexel, fineFeature) {
   return { data: out, size: D };
 }
 
+export const CONF_FIRM = 0.75; export const CONF_SOME = 0.25; // límites de verde / amarillo / rojo
 export const ZONES = Object.freeze(['Frente', 'Ojos', 'Nariz', 'Mejilla izquierda', 'Mejilla derecha', 'Boca y mentón']);
 
 /** Zona de la cara de cada punto de control (izquierda y derecha, como se ven en la imagen). */
@@ -1670,6 +1822,11 @@ export function reconstruct({ views, mainIndex = 0, canonical, textureSize = 204
   const shape = fuseVideos(V, canonical, (p) => onProgress('shape', p));
   onProgress('mesh', 0);
   const sub = new Subdivider(canonical.faces, N_LM, 2);
+  const conf1 = confidenceOf(shape, new Subdivider(canonical.faces, N_LM, 1));
+  const confidence = Float32Array.from(sub.linear(conf1, 1, 1));
+  // Lo que no se pudo medir en un lado se toma, si se puede, del otro lado de la cara.
+  const mirrored = borrowSymmetric(shape.positions, conf1.subarray(0, N_LM), canonical, neighborsOf(canonical.faces, N_LM));
+  shape.positions = mirrored.positions;
   const fine = sub.smooth(shape.positions);
   const uvs = sub.linear(canonical.uvs, 2);
   const check = checkMesh(fine, sub.faces, sub.smooth(canonical.positions));
@@ -1679,9 +1836,16 @@ export function reconstruct({ views, mainIndex = 0, canonical, textureSize = 204
     uvFine: uvs, canonical, size: textureSize, onProgress: (p) => onProgress('texture', p),
   });
   const normals = vertexNormals(fine, sub.faces);
+  onProgress('light', 0);
+  const ao = ambientOcclusion(fine, normals, sub.faces);
+  const roughness = Float32Array.from(sub.linear(skinRoughness(canonical), 1));
+  const orm = ormTexture(uvs, sub.faces, ao, roughness);
   const ang = shape.poses.map((p) => headAngles(p.R));
   const spanOf = (k) => Math.max(...ang.map((a) => a[k])) - Math.min(...ang.map((a) => a[k]));
+  const share = (lo, hi) => confidence.reduce((a, c) => a + (c >= lo && c < hi ? 1 : 0), 0) / confidence.length;
+  const zone = zoneOf(canonical); const byZone = ZONES.map((_, z) => { let s = 0; let n = 0; zone.forEach((q, i) => { if (q === z) { s += confidence[i]; n++; } }); return s / n; });
   return {
+    ao, roughness, orm, confidence, symmetryShare: mirrored.share, confidenceShares: { firm: share(CONF_FIRM, 2), single: share(CONF_SOME, CONF_FIRM), estimated: share(-1, CONF_SOME) }, confidenceByZone: byZone,
     positions: Float32Array.from(fine), normals: Float32Array.from(normals), tangents: vertexTangents(fine, normals, uvs, sub.faces),
     uvs: Float32Array.from(uvs), faces: sub.faces, control: Float32Array.from(shape.positions),
     texture, check, residual: shape.residual, focal: shape.focal, matched: shape.matched, voted: shape.voted, differences: shape.differences, yawSpan: spanOf('yaw'), pitchSpan: spanOf('pitch'), angles: ang,
@@ -1690,34 +1854,41 @@ export function reconstruct({ views, mainIndex = 0, canonical, textureSize = 204
 
 /* =================================================================== archivos */
 
-/** GLB (glTF 2.0 binario) con malla, normales, UV, textura y, si se da, relieve fino. Unidades: metros. */
-export function buildGlb({ positions, normals, uvs, faces, image, mime, tangents = null, relief = null, reliefMime = 'image/png' }) {
+/**
+ * GLB (glTF 2.0 binario) con malla, normales, UV y textura; si se dan, relieve fino (normalTexture)
+ * y textura ORM (sombras de contacto y rugosidad). Unidades: metros.
+ */
+export function buildGlb({ positions, normals, uvs, faces, image, mime, tangents = null, relief = null, reliefMime = 'image/png', ormImage = null, ormMime = 'image/png' }) {
   const n = positions.length / 3;
   const pos = Float32Array.from(positions, (v) => v * 0.01);
   const idx = n < 65535 ? Uint16Array.from(faces) : Uint32Array.from(faces);
   const min = [Infinity, Infinity, Infinity]; const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < pos.length; i++) { const c = i % 3; if (pos[i] < min[c]) min[c] = pos[i]; if (pos[i] > max[c]) max[c] = pos[i]; }
   const bump = !!(relief && tangents);
-  const parts = [pos, normals, uvs, idx, image, ...(bump ? [relief, tangents] : [])];
+  const imgs = [{ name: 'face_texture', bytes: image, mime }, ...(bump ? [{ name: 'face_relief', bytes: relief, mime: reliefMime }] : []), ...(ormImage ? [{ name: 'face_orm', bytes: ormImage, mime: ormMime }] : [])];
+  const first = bump ? 5 : 4; // vista del búfer de la primera imagen
+  const parts = [pos, normals, uvs, idx, ...(bump ? [tangents] : []), ...imgs.map((m) => m.bytes)];
   const views = []; let off = 0;
   parts.forEach((p, i) => {
-    views.push({ buffer: 0, byteOffset: off, byteLength: p.byteLength, ...(i < 3 || i === 6 ? { target: 34962 } : i === 3 ? { target: 34963 } : {}) });
+    views.push({ buffer: 0, byteOffset: off, byteLength: p.byteLength, ...(i < 3 || (bump && i === 4) ? { target: 34962 } : i === 3 ? { target: 34963 } : {}) });
     off += Math.ceil(p.byteLength / 4) * 4;
   });
+  const ormIndex = imgs.findIndex((m) => m.name === 'face_orm');
+  const pbr = { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: ormImage ? 1 : bump ? 0.6 : 0.85, ...(ormImage ? { metallicRoughnessTexture: { index: ormIndex } } : {}) };
   const json = {
     asset: { version: '2.0', generator: 'FaceOverlay Rostro 3D' },
     scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: 'face' }],
     meshes: [{ name: 'face_mesh', primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2, ...(bump ? { TANGENT: 4 } : {}) }, indices: 3, material: 0, mode: 4 }] }],
-    materials: [{ name: 'face_skin', doubleSided: true, pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: bump ? 0.6 : 0.85 }, ...(bump ? { normalTexture: { index: 1, scale: 1 } } : {}) }],
-    textures: [{ source: 0, sampler: 0 }, ...(bump ? [{ source: 1, sampler: 0 }] : [])],
+    materials: [{ name: 'face_skin', doubleSided: true, pbrMetallicRoughness: pbr, ...(bump ? { normalTexture: { index: 1, scale: 1 } } : {}), ...(ormImage ? { occlusionTexture: { index: ormIndex, strength: 1 } } : {}) }],
+    textures: imgs.map((_, k) => ({ source: k, sampler: 0 })),
     samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }],
-    images: [{ name: 'face_texture', bufferView: 4, mimeType: mime }, ...(bump ? [{ name: 'face_relief', bufferView: 5, mimeType: reliefMime }] : [])],
+    images: imgs.map((m, k) => ({ name: m.name, bufferView: first + k, mimeType: m.mime })),
     accessors: [
       { bufferView: 0, componentType: 5126, count: n, type: 'VEC3', min, max },
       { bufferView: 1, componentType: 5126, count: n, type: 'VEC3' },
       { bufferView: 2, componentType: 5126, count: n, type: 'VEC2' },
       { bufferView: 3, componentType: idx.BYTES_PER_ELEMENT === 2 ? 5123 : 5125, count: idx.length, type: 'SCALAR' },
-      ...(bump ? [{ bufferView: 6, componentType: 5126, count: n, type: 'VEC4' }] : []),
+      ...(bump ? [{ bufferView: 4, componentType: 5126, count: n, type: 'VEC4' }] : []),
     ],
     bufferViews: views, buffers: [{ byteLength: off }],
   };
@@ -1768,7 +1939,13 @@ export function validateGlb(bytes) {
   }
   const iv = g.bufferViews[g.images[0].bufferView];
   const img = bytes.slice(base + iv.byteOffset, base + iv.byteOffset + iv.byteLength);
-  return { vertices: n, triangles: I.length / 3, image: img, mime: g.images[0].mimeType, positions: P, relief: g.images.length > 1 };
+  const named = (name) => g.images.findIndex((m) => m.name === name);
+  const mat = g.materials[0];
+  if (named('face_orm') >= 0) {
+    const k = named('face_orm');
+    if (!mat.occlusionTexture || g.textures[mat.occlusionTexture.index].source !== k || g.textures[mat.pbrMetallicRoughness.metallicRoughnessTexture.index].source !== k) fail('la textura de sombras y brillo no está enlazada');
+  }
+  return { vertices: n, triangles: I.length / 3, image: img, mime: g.images[0].mimeType, positions: P, relief: named('face_relief') >= 0, orm: named('face_orm') >= 0 };
 }
 
 const CRC = (() => {
@@ -1809,7 +1986,7 @@ if (typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlob
   globalThis.onmessage = (ev) => {
     try {
       const r = reconstruct(ev.data, (stage, p) => globalThis.postMessage({ type: 'progress', stage, p }));
-      globalThis.postMessage({ type: 'done', result: r }, [r.texture.data.buffer, r.texture.detail.data.buffer]);
+      globalThis.postMessage({ type: 'done', result: r }, [r.texture.data.buffer, r.texture.detail.data.buffer, r.orm.data.buffer]);
     } catch (e) {
       globalThis.postMessage({ type: 'error', error: { code: e.code || 'ENGINE', message: String(e.message || e) } });
     }

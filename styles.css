@@ -348,6 +348,12 @@ main > p:has(> .back-link) { margin: 0; }
 }
 .viewer3d:active { cursor: grabbing; }
 .viewer-actions > .btn[aria-pressed="true"] { border-color: var(--primary); color: var(--primary); }
+.precision-box { margin: 0.25rem 0 0.75rem; }
+.precision-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; font-size: 0.92rem; }
+.precision-legend li { display: flex; gap: 0.5rem; align-items: baseline; }
+.precision-legend .swatch { flex: none; width: 0.9rem; height: 0.9rem; border-radius: 3px; transform: translateY(0.12rem); }
+.swatch-firm { background: #24ad52; } .swatch-single { background: #f5c21f; } .swatch-est { background: #d92929; }
+.precision-legend span[id] { color: var(--text-muted); white-space: nowrap; }
 .files-hint { margin: 1rem 0 0.5rem; }
 .file-links { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .file-links .btn { min-height: 44px; }

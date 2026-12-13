@@ -441,6 +441,19 @@ Cómo grabar, siempre despacio:
 
 Repetir el mismo movimiento ayuda poco: cada video debe mostrar algo distinto.
 
+### Ver precisión
+
+El botón **Ver precisión** pinta el modelo según lo bien medido que está cada zona:
+
+- **Verde:** medido de dos formas (por la posición de los puntos en varios fotogramas y comparando
+  la piel entre ellos) o por dos videos.
+- **Amarillo:** medido de una sola forma.
+- **Rojo:** no se pudo medir. Si el otro lado de la cara sí se midió, se completa con su reflejo;
+  si no, con una cara promedio.
+
+Debajo indica la zona menos medida y qué grabar para mejorarla. En la cabeza de prueba, el error
+mediano de los puntos fue de unos 4,6 mm en rojo, 2,2 mm en amarillo y 1,6 mm en verde.
+
 ### Matriz de fusión
 
 La tabla que aparece con el resultado indica qué parte de cada zona (frente, ojos, nariz, mejillas,
@@ -451,10 +464,10 @@ columna **Fusión**, graba otro video que la muestre.
 
 | Archivo | Contenido |
 |---|---|
-| `face_mesh.glb` | Malla (7257 vértices, 14 368 triángulos) con UV, normales, textura y mapa de relieve incrustados. glTF 2.0 |
+| `face_mesh.glb` | Malla (7257 vértices, 14 368 triángulos) con UV, normales, textura, mapa de relieve y textura de sombras de contacto y brillo (ORM) incrustados. glTF 2.0 |
 | `face_texture.png` | Textura de la piel, 2048×2048 (1024×1024 si la cara se ve pequeña), con transparencia fuera de la cara |
 | `face_uv.png` | Mapa UV plano con ojos, cejas, nariz, boca y contorno marcados |
-| `reconstruction.json` | Datos de cada video (`videos`), matriz de fusión (`fusion`), fotogramas analizados y usados, recuadro de la cara en el fotograma principal, vértices y triángulos, calidad, avisos, error y `status` |
+| `reconstruction.json` | Datos de cada video (`videos`), matriz de fusión (`fusion`), precisión por zonas (`quality.confidence`, `quality.confidence_by_zone`, `quality.symmetry_filled`), fotogramas analizados y usados, recuadro de la cara en el fotograma principal, vértices y triángulos, calidad, avisos, error y `status` |
 
 `status` vale `success`, `partial` (se puede usar, con las limitaciones de `warnings`) o `failed`
 (`error` explica el motivo). Si falla, la página ofrece descargar el informe.
@@ -480,8 +493,19 @@ Para abrir el modelo en Blender: *Archivo → Importar → glTF 2.0*.
 6. **Textura.** Combina los fotogramas que mejor ven cada zona, iguala su luz y descarta los que no
    concuerdan con los demás, por ejemplo por un mechón de pelo. Lo que está tapado en todos se
    rellena con el color de piel cercano.
-7. **Relieve e iluminación.** Del detalle de la piel sale un mapa de relieve fino, y el visor aplica
-   una luz pensada para piel.
+7. **Precisión y simetría.** Cada punto recibe una nota según cuánto lo fijan las cámaras de cada
+   video y si la comparación de la piel lo confirma. Los puntos sin medir cuya pareja del otro lado
+   sí se midió toman su reflejo, ajustado al plano de simetría de la propia cara.
+8. **Relieve e iluminación.** Del detalle de la piel sale un mapa de relieve fino.
+   - **Sombras de contacto:** desde 40 direcciones se mira qué partes de la malla quedan a la vista;
+     las cavidades (cuencas de los ojos, fosas nasales, comisuras, bajo la nariz) reciben luz de
+     menos direcciones, y los pliegues finos se oscurecen según su curvatura.
+   - **Brillo por zonas:** la frente, la nariz y el mentón brillan más que las mejillas; los labios
+     y los ojos, más todavía.
+   - Las dos cosas van en el GLB como textura ORM de glTF (`occlusionTexture` y
+     `metallicRoughnessTexture`), así que Blender o three.js las muestran igual que el visor.
+   - **Luz de piel en el visor:** la sombra se tiñe de rojo en el borde y en las cavidades, porque la
+     luz roja atraviesa más la piel, y los bordes reflejan un poco de luz (Fresnel).
 
 ### Por qué no usa COLMAP, OpenMVS ni DECA
 
@@ -498,7 +522,17 @@ permite publicarlo en GitHub. El módulo no añade dependencias.
 
 - **No es un escáner.** Capta las proporciones de la cara, no las orejas, y suaviza los rasgos muy
   marcados hacia una cara promedio. El relieve fino de la piel es una **estimación** hecha a partir
-  de la textura, no una medida.
+  de la textura, no una medida. Las sombras de contacto y el brillo por zonas son también una
+  aproximación: dependen de la forma calculada y de una piel típica, no de la piel de la persona.
+- **Un fotograma frontal no corrige la forma.** Se probó a dar mucho más peso al mejor fotograma de
+  frente y a ajustar ojos y labios al borde real de la imagen: el error quedó igual o peor, porque
+  el detector ya sitúa bien el ancho, el alto y los contornos; lo que falla es la profundidad.
+- **Más puntos no dan más precisión.** Se probó a medir también entre los 468 puntos y a votar con
+  más exigencia donde la cara se ve poco: no mejoró el resultado, porque el error viene de la
+  profundidad de los propios puntos, no de que falten. Lo que no aparece en ningún video no se puede
+  medir; **Ver precisión** dice qué grabar.
+- **La simetría es una aproximación:** ninguna cara es simétrica del todo (1–2 mm de diferencia
+  habitual; más con cicatrices o asimetrías marcadas).
 - **No comprueba que sea la misma persona.** Si las formas se diferencian más de 2,5 mm avisa, pero
   dos personas parecidas pueden pasar sin aviso. Mezclarlas da una cara que no es de nadie.
 - Más videos tardan más y usan más memoria. En un teléfono puede llevar varios minutos: si se queda

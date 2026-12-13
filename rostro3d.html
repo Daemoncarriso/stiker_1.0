@@ -101,6 +101,15 @@
       <div class="actions viewer-actions">
         <button id="view-front" class="btn btn-small" type="button">Ver de frente</button>
         <button id="view-relief" class="btn btn-small" type="button" aria-pressed="false">Ver solo el relieve</button>
+        <button id="view-precision" class="btn btn-small" type="button" aria-pressed="false" aria-controls="precision-box">Ver precisión</button>
+      </div>
+      <div id="precision-box" class="precision-box" hidden>
+        <ul class="precision-legend">
+          <li><span class="swatch swatch-firm" aria-hidden="true"></span><strong>Verde:</strong> medido de dos formas (por la posición de los puntos y comparando la piel) o por dos videos. <span id="share-firm"></span></li>
+          <li><span class="swatch swatch-single" aria-hidden="true"></span><strong>Amarillo:</strong> medido de una sola forma. <span id="share-single"></span></li>
+          <li><span class="swatch swatch-est" aria-hidden="true"></span><strong>Rojo:</strong> no se pudo medir. Se completó con el otro lado de la cara (si ese lado sí se midió) o con una cara promedio. <span id="share-est"></span></li>
+        </ul>
+        <p id="precision-tip" class="hint"></p>
       </div>
       <div id="matrix-box" hidden>
         <h3 id="h-matrix">Matriz de fusión</h3>
@@ -130,10 +139,10 @@
       <summary>Qué puede y qué no puede hacer</summary>
       <ul>
         <li>Calcula la forma con 468 puntos de la cara y la afina comparando la piel entre fotogramas. Capta las proporciones de ojos, nariz, boca, pómulos y contorno; <strong>no</strong> mide arrugas, poros ni orejas. No sirve para medir.</li>
-        <li>El relieve fino de la piel (cejas, pliegues, textura) se <strong>estima</strong> a partir de la imagen para que se vea más real. No es una medida. «Ver solo el relieve» lo quita y muestra la forma calculada.</li>
+        <li>El relieve fino de la piel (cejas, pliegues, textura) se <strong>estima</strong> a partir de la imagen para que se vea más real. No es una medida. «Ver solo el relieve» lo quita y muestra la forma calculada. Las sombras de las cavidades y el brillo de la piel también son una aproximación.</li>
         <li>No comprueba la identidad: si mezclas videos de personas distintas, saldrá una cara que no es de ninguna.</li>
         <li>No incluye pelo, cuello ni la parte de atrás de la cabeza.</li>
-        <li>Si la cabeza casi no gira, la profundidad se estima a partir de una cara promedio y el resultado se marca como <em>parcial</em>.</li>
+        <li>Si la cabeza casi no gira, la profundidad se estima a partir de una cara promedio y el resultado se marca como <em>parcial</em>. Lo que se ve de un solo lado se completa con el reflejo del otro: ninguna cara es simétrica del todo. «Ver precisión» muestra qué zonas se midieron y cuáles no.</li>
         <li>Todo se calcula en tu dispositivo. Los archivos solo existen en la memoria de esta pestaña hasta que los descargas.</li>
       </ul>
     </details>

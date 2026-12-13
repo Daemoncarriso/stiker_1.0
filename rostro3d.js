@@ -10,7 +10,7 @@
  */
 import { createEngine, installNetworkGuard, ASSETS } from './worker.js';
 import {
-  N_LM, REGIONS, codedError, parseCanonicalMesh, selectFrames, sharpnessOf, thumbOf, coveredShare, reconstruct, buildGlb, validateGlb, buildZip,
+  N_LM, REGIONS, ZONES, codedError, parseCanonicalMesh, selectFrames, sharpnessOf, thumbOf, coveredShare, reconstruct, buildGlb, validateGlb, buildZip,
 } from './rostro3d-motor.js';
 import { FaceViewer } from './rostro3d-visor.js';
 
@@ -355,8 +355,8 @@ async function readSelected(sel, signal, progress) {
 /** Ejecuta el motor en un Worker; si el navegador no lo admite, en la página. */
 function runEngine(input, signal, progress) {
   const many = new Set(input.views.map((v) => v.video)).size > 1;
-  const label = { shape: (p) => (p > 0.42 ? (many ? 'Superponiendo los modelos y afinando la superficie…' : 'Afinando la superficie…') : many ? 'Calculando la forma de cada video…' : 'Calculando la forma 3D…'), mesh: () => 'Construyendo la malla…', texture: () => 'Combinando la piel de todos los fotogramas…' };
-  const report = (stage, p) => progress({ shape: 0.75 * p, mesh: 0.75, texture: 0.76 + 0.24 * p }[stage], label[stage](p));  return new Promise((resolve, reject) => {
+  const label = { shape: (p) => (p > 0.42 ? (many ? 'Superponiendo los modelos y afinando la superficie…' : 'Afinando la superficie…') : many ? 'Calculando la forma de cada video…' : 'Calculando la forma 3D…'), mesh: () => 'Construyendo la malla…', texture: () => 'Combinando la piel de todos los fotogramas…', light: () => 'Calculando sombras y brillo de la piel…' };
+  const report = (stage, p) => progress({ shape: 0.75 * p, mesh: 0.75, texture: 0.76 + 0.2 * p, light: 0.97 }[stage], label[stage](p));  return new Promise((resolve, reject) => {
     let worker; let alive = false;
     const local = async () => { report('shape', 0); await sleep(30); try { resolve(reconstruct(input)); } catch (e) { reject(e); } };
     try { worker = new Worker(new URL('./rostro3d-motor.js', import.meta.url), { type: 'module' }); } catch { local(); return; }
@@ -378,7 +378,7 @@ function runEngine(input, signal, progress) {
 const toBlob = (c, type, q) => new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(codedError('IMAGE', 'El navegador no pudo crear la imagen.'))), type, q));
 const bytesOf = async (blob) => new Uint8Array(await blob.arrayBuffer());
 
-/** Relieve fino de la piel (mapa de normales) como lienzo. */
+/** Relieve fino (mapa de normales) o sombras y rugosidad (ORM) como lienzo. */
 function reliefCanvas({ data, size }) {
   const { c, ctx } = canvasOf(size, size);
   ctx.putImageData(new ImageData(data, size, size), 0, 0);
@@ -456,6 +456,11 @@ function judge(report, picked, r) {
   flag(picked.every((p) => p.sel.main.sharp < 0.005), 'Todo se ve borroso: la forma y la textura tendrán poco detalle. Limpia la lente, graba con más luz y deja que la cámara enfoque la cara.');
   flag(r.residual > 0.03, 'Los puntos no encajan bien entre fotogramas (gestos o movimiento rápido): la forma puede ser menos fiel.');
   flag(r.check.flippedArea > 0.01 || r.check.degenerate > 0, 'La malla tiene algunos triángulos deformados.');
+  const est = r.confidenceShares.estimated;
+  if (est > 0.2) {
+    const weakest = ZONES[r.confidenceByZone.indexOf(Math.min(...r.confidenceByZone))].toLowerCase();
+    w.push(`El ${nf(est * 100, 0)} % de la superficie no se pudo medir, sobre todo en la zona «${weakest}» (en rojo con «Ver precisión»). Se completó con el otro lado de la cara o con una cara promedio. Graba otro video que la muestre bien.`);
+  }
   if (r.texture.cleaned > 0.12) w.push(`El ${nf(r.texture.cleaned * 100, 0)} % de la textura estaba tapado en todos los videos (pelo, sombra o accesorios) y se rellenó con color de piel.`);
   if (r.faceHeight < 250) w.push('La cara se ve pequeña: la textura tendrá poco detalle.');
   if (picked.some((p) => p.severalFaces)) w.push('Hay más de una cara en algunos fotogramas: se usó la más grande.');
@@ -546,7 +551,8 @@ async function start() {
     const { png, flat } = textureCanvases(r.texture);
     const jpeg = await toBlob(flat, 'image/jpeg', 0.93);
     const bump = reliefCanvas(r.texture.detail);
-    const glb = buildGlb({ ...r, image: await bytesOf(jpeg), mime: 'image/jpeg', relief: await bytesOf(await toBlob(bump, 'image/jpeg', 0.9)), reliefMime: 'image/jpeg' });
+    const ormImage = await bytesOf(await toBlob(reliefCanvas(r.orm), 'image/png'));
+    const glb = buildGlb({ ...r, image: await bytesOf(jpeg), mime: 'image/jpeg', relief: await bytesOf(await toBlob(bump, 'image/jpeg', 0.9)), reliefMime: 'image/jpeg', ormImage, ormMime: 'image/png' });
     const checked = validateGlb(glb);
     const texturePng = await bytesOf(await toBlob(png, 'image/png'));
     const uvPng = await bytesOf(await toBlob(drawUvMap(canonical), 'image/png'));
@@ -557,7 +563,10 @@ async function start() {
     report.frames_used_texture = r.texture.views;
     report.mesh = { vertices: checked.vertices, triangles: checked.triangles, units: 'm', up_axis: 'Y' };
     report.texture = { width: r.texture.size, height: r.texture.size, coverage: round(r.texture.coverage, 3), occluded_filled: round(r.texture.cleaned, 3) };
-    report.quality = { yaw_range_deg: round(r.yawSpan, 1), pitch_range_deg: round(r.pitchSpan, 1), reprojection_error_pct_of_face: round(r.residual * 100, 2), image_matched_points: r.matched, depth_voted_ratio: round(r.voted), focal_length_ratio: round(r.focal) };
+    report.quality = { yaw_range_deg: round(r.yawSpan, 1), pitch_range_deg: round(r.pitchSpan, 1), reprojection_error_pct_of_face: round(r.residual * 100, 2), image_matched_points: r.matched, depth_voted_ratio: round(r.voted), focal_length_ratio: round(r.focal),
+      symmetry_filled: round(r.symmetryShare),
+      confidence: { measured_twice: round(r.confidenceShares.firm), measured_once: round(r.confidenceShares.single), estimated: round(r.confidenceShares.estimated) },
+      confidence_by_zone: Object.fromEntries(ZONES.map((z, i) => [z, round(r.confidenceByZone[i])])) };
     const m = r.texture.matrix;
     report.fusion = {
       videos_used: picked.length, zones: m.zones,
@@ -652,9 +661,18 @@ function showResult({ report, mesh, flat, bump, files }) {
   const viewer = new FaceViewer($('viewer'));
   let shown = false;
   try { shown = viewer.load({ ...mesh, image: flat, reliefImage: bump }); } catch (e) { console.warn('[Rostro 3D] Visor no disponible:', e); }
+  const q = report.quality.confidence;
+  $('share-firm').textContent = `(${nf(q.measured_twice * 100, 0)} %)`;
+  $('share-single').textContent = `(${nf(q.measured_once * 100, 0)} %)`;
+  $('share-est').textContent = `(${nf(q.estimated * 100, 0)} %)`;
+  const weakest = Object.entries(report.quality.confidence_by_zone).sort((a, b) => a[1] - b[1])[0];
+  $('precision-tip').textContent = weakest[1] < 0.5
+    ? `La zona menos medida es «${weakest[0].toLowerCase()}». Para mejorarla, graba otro video en el que se vea bien, girando la cabeza hacia ese lado.`
+    : 'Todas las zonas tienen al menos una medida. Las amarillas mejoran con otro video que las muestre desde otro ángulo.';
   state.viewer = viewer;
   $('viewer').closest('figure').hidden = !shown; document.querySelector('.viewer-actions').hidden = !shown;
-  $('view-relief').setAttribute('aria-pressed', 'false');
+  for (const id of ['view-relief', 'view-precision']) $(id).setAttribute('aria-pressed', 'false');
+  $('precision-box').hidden = true;
   $('h-result').focus({ preventScroll: true });
   $('sec-result').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -671,11 +689,15 @@ for (const c of ['c-own', 'c-use']) $(c).addEventListener('change', updateStart)
 $('start').addEventListener('click', start);
 $('cancel').addEventListener('click', () => state.job && state.job.abort(new DOMException('Cancelado', 'AbortError')));
 $('view-front').addEventListener('click', () => state.viewer && state.viewer.front());
-$('view-relief').addEventListener('click', (e) => {
-  const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
-  e.currentTarget.setAttribute('aria-pressed', String(on));
-  if (state.viewer) state.viewer.setRelief(on);
-});
+/** «Ver solo el relieve» y «Ver precisión» se excluyen: pulsar uno apaga el otro. */
+for (const [id, mode] of [['view-relief', 1], ['view-precision', 2]]) {
+  $(id).addEventListener('click', (e) => {
+    const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
+    for (const other of ['view-relief', 'view-precision']) $(other).setAttribute('aria-pressed', String(on && other === id));
+    $('precision-box').hidden = !(on && mode === 2);
+    if (state.viewer) state.viewer.setMode(on ? mode : 0);
+  });
+}
 $('restart').addEventListener('click', () => {
   clearResult();
   for (const v of state.videos.splice(0)) freeUrl(v.url);
