@@ -21,6 +21,12 @@ import {
 } from './completado-malla.js';
 
 export const TEXTURIZADO_DEFAULTS = Object.freeze({
+  // Con rostro.simetria (el plano que halló el relieve): los texeles sin dato toman el color medido del
+  // punto simétrico, con el tono corregido, antes de Telea y la piel copiada.
+  simetria: true, toleranciaEspejo: 0.01, // distancia máxima del punto reflejado a la captura (anchos de cara)
+  // El punto de origen, a más de estas aristas del borde de la captura: cerca del borde el video ve la
+  // cara muy de lado (rayas, manchas) y, sin esto, el margen exterior del molde se pintaba con ese borde.
+  bordeEspejo: 2,
   resolucion: 2048, umbral: 0.70, margenUv: 0.03, rangoUv: 0.15, teleaRadio: 3,
   r0: 4, r1: 24, ganancia: 1, tonoSigma: 6, ladoParche: 1 / 8, k: 4, saltosPiel: 25, mezclaPiel: 0.7,
   // true: un texel es real donde el relieve tomó lo medido (rostro.anclados); false: donde s ≥ umbral.
@@ -304,7 +310,13 @@ export function texturizarRostro({ rostro, captura }, opciones = {}, onProgress 
     const u = bary[0] * tv.uv0[a * 2] + bary[1] * tv.uv0[b * 2] + bary[2] * tv.uv0[c * 2];
     const v = bary[0] * tv.uv0[a * 2 + 1] + bary[1] * tv.uv0[b * 2 + 1] + bary[2] * tv.uv0[c * 2 + 1];
     const sx = u * S - 0.5; const sy = v * S - 0.5;
-    if (measured) { const mx = Math.min(S - 1, Math.max(0, Math.round(sx))); const my = Math.min(S - 1, Math.max(0, Math.round(sy))); if (!measured[my * S + mx]) { tapados++; continue; } }
+    if (measured) {
+      // Los 4 texeles que mezcla la lectura bilineal deben estar medidos: si uno es del color liso con
+      // el que la captura tapa lo que no vio, el texel sale manchado (y junto al reflejo se nota).
+      const x0 = Math.min(S - 1, Math.max(0, Math.floor(sx))); const y0 = Math.min(S - 1, Math.max(0, Math.floor(sy)));
+      const x1 = Math.min(S - 1, x0 + 1); const y1 = Math.min(S - 1, y0 + 1);
+      if (!measured[y0 * S + x0] || !measured[y0 * S + x1] || !measured[y1 * S + x0] || !measured[y1 * S + x1]) { tapados++; continue; }
+    }
     sampleBilinear(cap.data, S, S, 4, sx, sy, smp);
     for (let k = 0; k < 3; k++) img[i * 3 + k] = smp[k] / 255;
     for (const e of extras) {
@@ -319,6 +331,95 @@ export function texturizarRostro({ rostro, captura }, opciones = {}, onProgress 
     }
     valido[i] = 1;
   }
+  // 2a') Reflejo (si el relieve encontró el plano de simetría): en los texeles sin dato, primero el color
+  // propio de la captura si está cerca y se midió; si no, el color medido del punto simétrico, con su
+  // tono corregido para que en el borde coincida con lo medido. Lo que quede lo rellenan Telea y la piel
+  // copiada, como antes.
+  const espejoTex = new Uint8Array(N); const propioTex = new Uint8Array(N); let nEsp = 0; let nPropio = 0; let nTono = 0;
+  const plano = o.simetria && rostro.simetria ? rostro.simetria.plano : null;
+  // El color propio va con la opción de simetría aunque el plano no se pudiera usar: con la confianza de
+  // la captura, una zona puede no anclarse (forma estimada) y tener el color bien medido.
+  if (o.simetria) {
+    const pn = plano ? plano.n : [1, 0, 0]; const pd = plano ? plano.d : 0; const Q = [0, 0, 0];
+    const refl = (x, y, z) => { const s = 2 * (pn[0] * x + pn[1] * y + pn[2] * z - pd); Q[0] = x - s * pn[0]; Q[1] = y - s * pn[1]; Q[2] = z - s * pn[2]; return Q; };
+    const tol = Math.max(2 * cap.paso, o.toleranciaEspejo * frame.ancho); const tol2 = tol * tol;
+    const bTree = segs.length ? segmentTree(cX, Int32Array.from(segs)) : null; const bMin2 = (o.bordeEspejo * cap.paso) ** 2;
+    const uvAt = (r) => { const a = cF[r.i * 3]; const b = cF[r.i * 3 + 1]; const c = cF[r.i * 3 + 2]; return [r.u * captura.uvs[a * 2] + r.v * captura.uvs[b * 2] + r.w * captura.uvs[c * 2], r.u * captura.uvs[a * 2 + 1] + r.v * captura.uvs[b * 2 + 1] + r.w * captura.uvs[c * 2 + 1]]; };
+    // Punto de la captura cercano a (x, y, z), fuera de su borde y con el texel medido; o null.
+    const source = (x, y, z, lim2) => {
+      const r = cap.tree.nearest(x, y, z, lim2); if (!r) return null;
+      if (bTree && bTree.nearest(r.x, r.y, r.z, bMin2)) return null;
+      // Los 4 texeles de la lectura bilineal, medidos.
+      const uv = uvAt(r); const x0 = Math.min(S - 1, Math.max(0, Math.floor(uv[0] * S - 0.5))); const y0 = Math.min(S - 1, Math.max(0, Math.floor(uv[1] * S - 0.5)));
+      const x1 = Math.min(S - 1, x0 + 1); const y1 = Math.min(S - 1, y0 + 1);
+      return coverage[y0 * S + x0] && coverage[y0 * S + x1] && coverage[y1 * S + x0] && coverage[y1 * S + x1] ? uv : null;
+    };
+    // Color propio: el de la captura en el mismo punto, si está a menos de ~2 mm y se midió. Sirve donde la
+    // forma no se ancló (era poco fiable o se corrigió con el reflejo) pero el color sí se vio bien.
+    // Después, el color del punto simétrico tal cual (el tono se corrige abajo).
+    const tolP2 = (Math.max(2 * cap.paso, 0.015 * frame.ancho)) ** 2;
+    const pointAt = (i) => {
+      const q = tri[i]; baryAt(q, (i % res) + 0.5, Math.floor(i / res) + 0.5);
+      const a = F[q * 3]; const b = F[q * 3 + 1]; const c = F[q * 3 + 2];
+      return [0, 1, 2].map((k) => bary[0] * X[a * 3 + k] + bary[1] * X[b * 3 + k] + bary[2] * X[c * 3 + k]);
+    };
+    const mirrorAt = (P, out) => { const m = refl(P[0], P[1], P[2]); const uv = source(m[0], m[1], m[2], tol2); if (!uv) return false; sampleBilinear(cap.data, S, S, 4, uv[0] * S - 0.5, uv[1] * S - 0.5, out); return true; };
+    for (let i = 0; i < N; i++) {
+      if (!isla[i] || valido[i]) continue;
+      const P = pointAt(i);
+      const uv = source(P[0], P[1], P[2], tolP2);
+      if (uv) { sampleBilinear(cap.data, S, S, 4, uv[0] * S - 0.5, uv[1] * S - 0.5, smp); for (let k = 0; k < 3; k++) img[i * 3 + k] = smp[k] / 255; valido[i] = 1; propioTex[i] = 1; nPropio++; continue; }
+      if (!plano || !mirrorAt(P, smp)) continue;
+      for (let k = 0; k < 3; k++) img[i * 3 + k] = smp[k] / 255;
+      valido[i] = 1; espejoTex[i] = 1; nEsp++;
+    }
+    // Corrección de tono, por texel: en una franja de texeles medidos junto al reflejo se calcula
+    // «medido − reflejo» (con el color del reflejo en esos mismos texeles), se promedia en celdas de
+    // ~8 px (así los poros no cuentan) y se reparte hacia el interior del reflejo por difusión armónica
+    // en esa rejilla. En el borde el reflejo toma el tono de lo medido; hacia el centro, el suyo más la
+    // diferencia suave del borde. Por eso un lado más iluminado no deja mancha.
+    if (nEsp) {
+      const f = Math.max(1, Math.round(res / 256)); const cw = Math.ceil(res / f); const C = cw * cw;
+      const { dist2 } = nearestKnown(espejoTex, res, res); const w2 = (3 * f) ** 2;
+      const sum = new Float64Array(C * 3); const cnt = new Float64Array(C); const dom = new Uint8Array(C);
+      for (let i = 0; i < N; i++) {
+        const cell = Math.floor(Math.floor(i / res) / f) * cw + Math.floor((i % res) / f);
+        if (espejoTex[i]) { dom[cell] = 1; continue; }
+        if (!isla[i] || !valido[i] || dist2[i] > w2) continue;
+        if (!mirrorAt(pointAt(i), smp)) continue;
+        for (let k = 0; k < 3; k++) sum[cell * 3 + k] += img[i * 3 + k] - smp[k] / 255;
+        cnt[cell]++; nTono++;
+      }
+      // Rejilla: conocida (franja con datos), dominio (reflejo sin datos de franja) y libre (resto).
+      const val = new Float64Array(C * 3); const known = new Uint8Array(C);
+      for (let c = 0; c < C; c++) if (cnt[c]) { known[c] = 1; dom[c] = 0; for (let k = 0; k < 3; k++) val[c * 3 + k] = sum[c * 3 + k] / cnt[c]; }
+      // Difusión armónica (SOR) en el dominio; los vecinos libres no cuentan (borde de Neumann).
+      const cells = []; for (let c = 0; c < C; c++) if (dom[c]) cells.push(c);
+      for (let it = 0; it < 600 && cells.length; it++) {
+        let cambio = 0;
+        for (const c of cells) {
+          const x = c % cw; const y = (c - x) / cw; let m = 0; const s = [0, 0, 0];
+          for (const d of [x > 0 ? c - 1 : -1, x < cw - 1 ? c + 1 : -1, y > 0 ? c - cw : -1, y < cw - 1 ? c + cw : -1]) {
+            if (d < 0 || !(known[d] || dom[d])) continue; m++; for (let k = 0; k < 3; k++) s[k] += val[d * 3 + k];
+          }
+          if (!m) continue;
+          for (let k = 0; k < 3; k++) { const nv = val[c * 3 + k] + 1.8 * (s[k] / m - val[c * 3 + k]); cambio = Math.max(cambio, Math.abs(nv - val[c * 3 + k])); val[c * 3 + k] = nv; }
+        }
+        if (cambio < 1e-4) break;
+      }
+      const lleno = Uint8Array.from(known, (v, c) => v || dom[c]); padNearest(val, cw, cw, 3, lleno);
+      for (let i = 0; i < N; i++) {
+        if (!espejoTex[i]) continue;
+        // Bilineal entre los centros de celda.
+        const gx = Math.min(cw - 1, Math.max(0, ((i % res) + 0.5) / f - 0.5)); const gy = Math.min(cw - 1, Math.max(0, (Math.floor(i / res) + 0.5) / f - 0.5));
+        const x0 = Math.floor(gx); const y0 = Math.floor(gy); const x1 = Math.min(cw - 1, x0 + 1); const y1 = Math.min(cw - 1, y0 + 1); const tx = gx - x0; const ty = gy - y0;
+        for (let k = 0; k < 3; k++) {
+          const v = (1 - ty) * ((1 - tx) * val[(y0 * cw + x0) * 3 + k] + tx * val[(y0 * cw + x1) * 3 + k]) + ty * ((1 - tx) * val[(y1 * cw + x0) * 3 + k] + tx * val[(y1 * cw + x1) * 3 + k]);
+          img[i * 3 + k] = Math.min(1, Math.max(0, img[i * 3 + k] + v));
+        }
+      }
+    }
+  }
   const huecos = new Uint8Array(N); let nIsla = 0; let nVal = 0; let nHue = 0;
   for (let i = 0; i < N; i++) { nIsla += isla[i]; nVal += valido[i]; if (isla[i] && !valido[i]) { huecos[i] = 1; nHue++; } }
   padNearest(img, res, res, 3, isla);
@@ -329,7 +430,7 @@ export function texturizarRostro({ rostro, captura }, opciones = {}, onProgress 
   lap('inpainting'); onProgress('triplanar', 0.7);
   // 3) Triplanar del detalle de piel sobre el tono local.
   const out = new Uint8ClampedArray(N * 4); const mapa = new Uint8ClampedArray(N * 4);
-  for (let i = 0; i < N; i++) { for (let k = 0; k < 3; k++) out[i * 4 + k] = u8(img[i * 3 + k]); out[i * 4 + 3] = 255; mapa[i * 4 + 3] = 255; if (valido[i]) mapa[i * 4] = 255; }
+  for (let i = 0; i < N; i++) { for (let k = 0; k < 3; k++) out[i * 4 + k] = u8(img[i * 3 + k]); out[i * 4 + 3] = 255; mapa[i * 4 + 3] = 255; if (valido[i]) mapa[i * 4] = 255; if (espejoTex[i]) mapa[i * 4 + 1] = 255; } // amarillo: espejo
   let sumA = 0; let parche = null; let blocks = null;
   if (nHue) {
     const lado = Math.max(32, Math.floor(S * o.ladoParche));
@@ -413,7 +514,8 @@ export function texturizarRostro({ rostro, captura }, opciones = {}, onProgress 
   tonos.sort((p, q) => p - q);
   const metricas = {
     resolucion: res, texeles_isla: nIsla,
-    pct_transferencia: pct(nVal), pct_inpainting: pct(nHue - sumA), pct_triplanar: pct(sumA),
+    pct_transferencia: pct(nVal - nEsp), pct_espejo: pct(nEsp), pct_color_propio: pct(nPropio), pct_inpainting: pct(nHue - sumA), pct_triplanar: pct(sumA),
+    simetria: { usada: !!plano, texeles_espejo: nEsp, texeles_color_propio: nPropio, texeles_tono: nTono },
     vertices_anclados_pct: +(100 * tv.anclados).toFixed(2), umbral_similitud: rostro.similitud ? o.umbral : null,
     texeles_tapados_como_hueco: tapados, sigma_color_px: +tv.sigma.toFixed(2), densidad_texel: +cap.densidad.toFixed(1),
     parche: parche ? { x: parche.x, y: parche.y, lado: parche.lado, costo: +parche.costo.toFixed(4) } : null,

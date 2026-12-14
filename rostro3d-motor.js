@@ -1884,7 +1884,9 @@ export function completeFace(r, canonical, onProgress = () => {}) {
   const t0 = Date.now();
   try {
     const opciones = canonical ? { plantilla: faceTemplateOf(canonical) } : {};
-    const rel = completarRelieve({ positions: r.positions, faces: r.faces }, opciones, (stage, p) => onProgress(stage === 'ajuste' ? 0.05 + 0.55 * p : stage === 'listo' ? 0.62 : { molde: 0.01, rigido: 0.03, fusion: 0.6, control: 0.61 }[stage] ?? 0));
+    // La confianza por vértice marca lo medido: lo estimado (rojo en «Ver precisión») se rellena con el
+    // reflejo de la otra mitad si se midió, o con la cara promedio.
+    const rel = completarRelieve({ positions: r.positions, faces: r.faces, confianza: r.confidence }, { ...opciones, confMin: CONF_SOME }, (stage, p) => onProgress(stage === 'ajuste' ? 0.05 + 0.55 * p : stage === 'listo' ? 0.62 : { molde: 0.01, rigido: 0.03, fusion: 0.6, control: 0.61 }[stage] ?? 0));
     const out = { estado: rel.estado, relieve: rel.metricas, avisos: rel.avisos.slice(), similitud: rel.similitud, molde: rel.molde };
     if (rel.estado !== 'ok') { out.segundos = (Date.now() - t0) / 1000; return out; }
     const tex = texturizarRostro({

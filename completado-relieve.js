@@ -16,8 +16,16 @@ import {
   meanEdgeLength, hops, sampleSurface, triangleTree, segmentTree, pointTree, jacobiEigen, similarityTransform, BlockCholesky, blockMatVec, pcg,
   insidePolygon, polygonDistance, inRegion, delaunay, readMesh, rng,
 } from './completado-malla.js';
+import { fitSymmetryPlane, reflectMesh, trustedFaces, planeEnMundo, rimCorrection } from './completado-simetria.js';
 
 export const RELIEVE_DEFAULTS = Object.freeze({
+  // Simetría (completado-simetria.js): donde falta lo medido y el otro lado sí se midió, el molde se
+  // ajusta al reflejo de la propia cara (con la corrección del borde) en vez de quedarse con su forma.
+  simetria: true,
+  asimetriaMax: 0.015,     // diferencia mediana entre los dos lados, en anchos de cara (≈ 2 mm); más: no se usa
+  pesoEspejo: 1,           // peso del reflejo en el ajuste, frente a 1 de lo medido (solo donde no hay medido)
+  confMin: 0.25,           // con input.confianza: un triángulo cuenta como medido si sus 3 vértices llegan
+  confMinArea: 0.4,        // si lo medido es menos de esta fracción de las caras, se ignora la confianza
   arriba: '+y',            // eje «arriba» de la captura (glTF usa +Y)
   margen: 0.03,            // margen alrededor del contorno, en anchos de cara
   verticesMolde: 8000,     // vértices del molde dentro del contorno + margen
@@ -355,12 +363,13 @@ function rigidICP(Vm, Fm, cap, o) {
  * s = 0 si el punto más cercano cae a menos de margenBorde aristas de cualquier borde, si el ángulo
  * entre normales pasa de angMax o si d > dMax.
  */
-export function similarityOf(Vd, Fm, cap, o) {
+export function similarityOf(Vd, Fm, cap, o, mask = null) {
   const n = Vd.length / 3; const N = vertexNormals(Vd, Fm);
-  const P = new Float64Array(n * 3); const d = new Float64Array(n); const cos = new Float64Array(n); const valid = new Uint8Array(n); const tri = new Int32Array(n);
+  const P = new Float64Array(n * 3); const d = new Float64Array(n).fill(Infinity); const cos = new Float64Array(n); const valid = new Uint8Array(n); const tri = new Int32Array(n).fill(-1);
   const cosMax = Math.cos((o.angMax * Math.PI) / 180); const bMin = o.margenBorde * cap.paso;
   const dv = [];
   for (let i = 0; i < n; i++) {
+    if (mask && !mask[i]) continue; // mask: solo estos vértices (el resto, no válidos)
     const r = cap.tree.nearest(Vd[i * 3], Vd[i * 3 + 1], Vd[i * 3 + 2]);
     P[i * 3] = r.x; P[i * 3 + 1] = r.y; P[i * 3 + 2] = r.z; d[i] = Math.sqrt(r.d2); tri[i] = r.i;
     const t = r.i; cos[i] = N[i * 3] * cap.Fn[t * 3] + N[i * 3 + 1] * cap.Fn[t * 3 + 1] + N[i * 3 + 2] * cap.Fn[t * 3 + 2];
@@ -376,7 +385,28 @@ export function similarityOf(Vd, Fm, cap, o) {
 
 /* =================================================================== 6) ICP no rígido */
 
-function nonrigidICP(V0, Fm, cap, o, inside, onStage) {
+/**
+ * Reflejo como objetivo: similitud de cada vértice con la cara reflejada (solo donde mask) y la
+ * corrección del borde (medido − reflejo, repartido por difusión armónica desde los vértices anclados
+ * que también tienen reflejo).
+ */
+function mirrorField(Vd, Fm, cap, mir, o, inside, adj, S) {
+  const n = Vd.length / 3;
+  const Sm = similarityOf(Vd, Fm, mir, o, inside);
+  const known = new Uint8Array(n); const vals = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) if (S.w[i] >= o.umbral && Sm.valid[i]) { known[i] = 1; for (let k = 0; k < 3; k++) vals[i * 3 + k] = S.P[i * 3 + k] - Sm.P[i * 3 + k]; }
+  return { Sm, corr: rimCorrection(adj, n, vals, 3, known, Vd) };
+}
+
+/** Objetivo de cada vértice: lo medido si es válido; si no, el reflejo corregido (si lo hay). */
+function combinedTarget(S, Sm, corr, o) {
+  if (!Sm) return { w: S.w, P: S.P };
+  const n = S.w.length; const w = Float64Array.from(S.w); const P = Float64Array.from(S.P);
+  for (let i = 0; i < n; i++) if (!S.valid[i] && Sm.valid[i]) { w[i] = o.pesoEspejo * Sm.w[i]; for (let k = 0; k < 3; k++) P[i * 3 + k] = Sm.P[i * 3 + k] + corr[i * 3 + k]; }
+  return { w, P };
+}
+
+function nonrigidICP(V0, Fm, cap, o, inside, onStage, mir = null) {
   const n = V0.length / 3; const adj = adjacency(Fm, n); const { off, list } = adj;
   const chol = new BlockCholesky(n, 4, off, list, V0);
   const esc = n / 2562; const g2 = o.gamma * o.gamma;
@@ -391,24 +421,31 @@ function nonrigidICP(V0, Fm, cap, o, inside, onStage) {
   const diag = new Float64Array(n * 16); const offv = new Float64Array(list.length * 16); const rhs = new Float64Array(n * 12);
   let prev = stageMetrics(apply(X)); const etapas = []; let factorizaciones = 0; let pcgIters = 0;
   let tSim = 0; let tArm = 0; let tFac = 0; let tSol = 0; // ms: similitud, armado, factorización, resolución (incluye tFac)
+  let tMir = 0;
   for (const alfa of o.alfas) {
     const t0 = now(); const Xstart = Float64Array.from(X); let it = 0;
     const k = alfa * alfa * esc;
     for (let q = 0; q < list.length; q++) { offv.fill(0, q * 16, q * 16 + 16); offv[q * 16] = -k; offv[q * 16 + 5] = -k; offv[q * 16 + 10] = -k; offv[q * 16 + 15] = -k * g2; }
+    // La corrección del borde del reflejo se recalcula una vez por etapa.
+    let corr = null;
+    if (mir) { const tm = now(); const Vd = apply(X); corr = mirrorField(Vd, Fm, cap, mir, o, inside, adj, similarityOf(Vd, Fm, cap, o)).corr; tMir += now() - tm; }
     for (; it < o.iters; it++) {
       let tq = now();
       const Vd = apply(X); const S = similarityOf(Vd, Fm, cap, o);
+      let Sm = null;
+      if (mir) { const mask = new Uint8Array(n); for (let i = 0; i < n; i++) mask[i] = inside[i] && !S.valid[i] ? 1 : 0; Sm = similarityOf(Vd, Fm, mir, o, mask); }
+      const T = combinedTarget(S, Sm, corr, o);
       tSim += now() - tq; tq = now();
       let nv = 0; for (let i = 0; i < n; i++) nv += S.valid[i];
       if (nv < 10) break;
       diag.fill(0); rhs.fill(0);
       for (let i = 0; i < n; i++) {
-        const deg = off[i + 1] - off[i]; const o16 = i * 16; const w2 = S.w[i] * S.w[i];
+        const deg = off[i + 1] - off[i]; const o16 = i * 16; const w2 = T.w[i] * T.w[i];
         const v = [V0[i * 3], V0[i * 3 + 1], V0[i * 3 + 2], 1];
-        const bm = S.w[i] === 0 ? o.beta * o.beta * esc : 0;
+        const bm = T.w[i] === 0 ? o.beta * o.beta * esc : 0;
         for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) diag[o16 + r * 4 + c] = w2 * v[r] * v[c];
         for (let r = 0; r < 4; r++) diag[o16 + r * 5] += k * deg * (r === 3 ? g2 : 1) + bm + 1e-9;
-        for (let r = 0; r < 4; r++) for (let c = 0; c < 3; c++) rhs[i * 12 + r * 3 + c] = w2 * v[r] * S.P[i * 3 + c] + (r === c ? bm : 0);
+        for (let r = 0; r < 4; r++) for (let c = 0; c < 3; c++) rhs[i * 12 + r * 3 + c] = w2 * v[r] * T.P[i * 3 + c] + (r === c ? bm : 0);
       }
       // Solución exacta en cada iteración: la estructura simbólica ya está hecha y factorizar cuesta lo
       // mismo que 4 o 5 vueltas de gradiente conjugado, que aquí necesitaría 12 o más (medido con la
@@ -432,7 +469,7 @@ function nonrigidICP(V0, Fm, cap, o, inside, onStage) {
     if (conservada) prev = m;
   }
   const s3 = (ms) => +(ms / 1000).toFixed(3);
-  return { Vd: apply(X), etapas, adj, solver: { factorizaciones, iteraciones_pcg: pcgIters, bloques_L: chol.nnz, segundos: { similitud: s3(tSim), armado: s3(tArm), factorizacion: s3(tFac), resolucion: s3(tSol) } } };
+  return { Vd: apply(X), etapas, adj, solver: { factorizaciones, iteraciones_pcg: pcgIters, bloques_L: chol.nnz, segundos: { similitud: s3(tSim), armado: s3(tArm), factorizacion: s3(tFac), resolucion: s3(tSol), reflejo: s3(tMir) } } };
 }
 
 /* =================================================================== 7) fusión, 8) recorte */
@@ -451,20 +488,34 @@ export function anchoredOf(S, n, o) {
   return a;
 }
 
-function fuse(Vd, n, adj, S, o) {
-  const anchored = anchoredOf(S, n, o);
-  const free = Uint8Array.from(anchored, (a) => 1 - a);
+/**
+ * Fusión en tres categorías: medido (s ≥ umbral con la captura), espejo (sin medido, pero s ≥ umbral
+ * con el reflejo corregido) y molde (el resto). Medido y espejo toman su punto; el molde queda, con la
+ * transición de `banda` aristas y `relajacion` pasadas en la banda.
+ */
+function fuse(Vd, n, adj, S, o, M = null, inside = null) {
+  const anchored = anchoredOf(S, n, o); const espejo = new Uint8Array(n); const T = Float64Array.from(S.P);
+  if (M) {
+    for (let i = 0; i < n; i++) {
+      if (anchored[i] || !inside[i] || !M.Sm.valid[i]) continue;
+      // Similitud con el reflejo ya corregido (el que de verdad se va a usar).
+      let d2 = 0; for (let k = 0; k < 3; k++) { const t = M.Sm.P[i * 3 + k] + M.corr[i * 3 + k]; T[i * 3 + k] = t; d2 += (t - Vd[i * 3 + k]) ** 2; }
+      const s = Math.min(1, Math.max(0, M.Sm.cos[i])) / (1 + d2 / (M.Sm.sigma * M.Sm.sigma));
+      if (s >= o.umbral) espejo[i] = 1;
+    }
+  }
+  const free = Uint8Array.from(anchored, (a, i) => (a || espejo[i] ? 0 : 1));
   let any = false; for (const f of free) if (f) { any = true; break; }
   const sal = any ? hops(adj, n, free) : new Float64Array(n).fill(99);
   const peso = new Float64Array(n); for (let i = 0; i < n; i++) peso[i] = smoothstep(Math.min(1, sal[i] / o.banda));
-  const Vf = new Float64Array(n * 3); for (let i = 0; i < n * 3; i++) Vf[i] = Vd[i] + peso[(i / 3) | 0] * (S.P[i] - Vd[i]);
+  const Vf = new Float64Array(n * 3); for (let i = 0; i < n * 3; i++) Vf[i] = Vd[i] + peso[(i / 3) | 0] * (T[i] - Vd[i]);
   const zone = []; for (let i = 0; i < n; i++) if (sal[i] > 0 && sal[i] <= o.banda + 1) zone.push(i);
   for (let pass = 0; pass < (zone.length ? o.relajacion : 0); pass++) {
     const avg = new Float64Array(zone.length * 3);
     zone.forEach((i, j) => { const a = adj.off[i]; const b = adj.off[i + 1]; for (let q = a; q < b; q++) for (let k = 0; k < 3; k++) avg[j * 3 + k] += Vf[adj.list[q] * 3 + k] / (b - a); });
-    zone.forEach((i, j) => { for (let k = 0; k < 3; k++) { let x = 0.5 * Vf[i * 3 + k] + 0.5 * avg[j * 3 + k]; x += peso[i] * (S.P[i * 3 + k] - x); Vf[i * 3 + k] = x; } });
+    zone.forEach((i, j) => { for (let k = 0; k < 3; k++) { let x = 0.5 * Vf[i * 3 + k] + 0.5 * avg[j * 3 + k]; x += peso[i] * (T[i * 3 + k] - x); Vf[i * 3 + k] = x; } });
   }
-  return { Vf, anchored, saltos: sal, peso };
+  return { Vf, anchored, espejo, saltos: sal, peso };
 }
 
 /** Recorta al contorno + margen, deja un disco limpio y suaviza solo el lazo del borde. */
@@ -513,12 +564,31 @@ export function completarRelieve(input, opciones = {}, onProgress = () => {}) {
   // 1) Orientación y escala.
   const marco = localFrame(W.positions, Fc, n, loops[0].vertices, o.arriba);
   const Vl = toLocal(W.positions, marco);
-  const cap = captureTarget(Vl, Fc, n, loops); cap.ancho = marco.ancho;
+  // Lo medido: con input.confianza (por vértice), solo los triángulos de confianza suficiente. El resto
+  // (lo que la reconstrucción estimó) cuenta como hueco: lo rellenan el reflejo o el molde.
+  let Ft = Fc; let confUsada = false;
+  if (input.confianza) {
+    const cw = new Float64Array(n).fill(Infinity); for (let i = 0; i < W.map.length; i++) cw[W.map[i]] = Math.min(cw[W.map[i]], input.confianza[i]);
+    const T = trustedFaces(Fc, cw, o.confMin);
+    if (T.length >= o.confMinArea * Fc.length) { Ft = T; confUsada = true; } else avisos.push(`Solo el ${Math.round((100 * T.length) / Fc.length)} % de la captura tiene confianza suficiente: se usa entera.`);
+  }
+  const tLoops = Ft === Fc ? loops : borderLoops(Vl, Ft, n).loops;
+  const cap = captureTarget(Vl, Ft, n, tLoops); cap.ancho = marco.ancho;
   if (cap.flipped) avisos.push('Las normales de la captura apuntaban hacia adentro: se invirtieron.');
   // 2) Contorno exterior y huecos interiores.
   const contour = loops[0].vertices; const poly = new Float64Array(contour.length * 2);
   contour.forEach((v, i) => { poly[i * 2] = Vl[v * 3]; poly[i * 2 + 1] = Vl[v * 3 + 1]; });
   const huecos = loops.length - 1;
+  // 2b) Plano de simetría y la captura reflejada.
+  let mir = null; let plano = null;
+  if (o.simetria) {
+    // Con las normales al revés, las dos de cada pareja también lo están: la comparación sigue valiendo.
+    plano = fitSymmetryPlane(Vl, Ft, { asimetriaMax: o.asimetriaMax });
+    if (plano.usable) {
+      const R = reflectMesh(Vl, cap.F, plano);
+      mir = captureTarget(R.positions, R.faces, n, borderLoops(R.positions, R.faces, n).loops);
+    } else avisos.push(`No se usó la simetría: ${plano.motivo}.`);
+  }
   lap('preparacion'); onProgress('molde', 0);
   // 3) Molde denso recortado al rostro.
   const mold = o.plantilla ? templateMold(o.plantilla, Vl, poly, o) : ellipsoidMold(Vl, poly, o);
@@ -529,11 +599,12 @@ export function completarRelieve(input, opciones = {}, onProgress = () => {}) {
   // 5–6) Moldeado no rígido por etapas, con memoria del molde.
   const nm = rig.V.length / 3; const inside = new Uint8Array(nm);
   for (let i = 0; i < nm; i++) inside[i] = insidePolygon(poly, rig.V[i * 3], rig.V[i * 3 + 1]) ? 1 : 0;
-  const nr = nonrigidICP(rig.V, mold.faces, cap, o, inside, (fila, k) => onProgress('ajuste', k / o.alfas.length, fila));
+  const nr = nonrigidICP(rig.V, mold.faces, cap, o, inside, (fila, k) => onProgress('ajuste', k / o.alfas.length, fila), mir);
   lap('noRigido'); onProgress('fusion', 0);
-  // 7) Fusión con el relieve real (anclados: s ≥ umbral).
+  // 7) Fusión con el relieve real (anclados: s ≥ umbral) y, donde no lo hay, con el reflejo.
   const S = similarityOf(nr.Vd, mold.faces, cap, o);
-  const fu = fuse(nr.Vd, nm, nr.adj, S, o);
+  const M = mir ? mirrorField(nr.Vd, mold.faces, cap, mir, o, inside, nr.adj, S) : null;
+  const fu = fuse(nr.Vd, nm, nr.adj, S, o, M, inside);
   // 8) Recorte al contorno + margen y borde limpio.
   let cr = cropToFace(fu.Vf, nr.Vd, mold.faces, nm, S.w, poly, o);
   let chk = checkDisk(cr.X, cr.F, cr.m, cr.Xd); let unsnapped = 0;
@@ -554,7 +625,7 @@ export function completarRelieve(input, opciones = {}, onProgress = () => {}) {
   lap('fusion'); onProgress('control', 0);
   // 9) Control final: puntos de la captura con un vértice anclado a menos de controlRadio.
   const anchoredIds = []; for (let i = 0; i < cr.m; i++) if (cr.s[i] >= o.umbral) anchoredIds.push(i);
-  const smp = sampleSurface(Vl, Fc, o.muestrasControl, 11); let near = 0;
+  const smp = sampleSurface(Vl, cap.F, o.muestrasControl, 11); let near = 0; // solo la superficie medida
   if (anchoredIds.length) {
     const tree = pointTree(cr.X, Int32Array.from(anchoredIds));
     for (let q = 0; q < smp.tri.length; q++) if (tree.nearest(smp.P[q * 3], smp.P[q * 3 + 1], smp.P[q * 3 + 2], o.controlRadio * o.controlRadio)) near++;
@@ -563,8 +634,16 @@ export function completarRelieve(input, opciones = {}, onProgress = () => {}) {
   const estado = control >= o.controlMin ? 'ok' : 'calidad_insuficiente';
   lap('control');
   // Área rellenada: triángulos con algún vértice sin anclar.
-  let aT = 0; let aF = 0; const c3 = [0, 0, 0];
-  for (let q = 0; q < cr.F.length / 3; q++) { const [a, b, c] = [cr.F[q * 3], cr.F[q * 3 + 1], cr.F[q * 3 + 2]]; const ar = 0.5 * normalOf(cr.X, a, b, c, c3); aT += ar; if (cr.s[a] < o.umbral || cr.s[b] < o.umbral || cr.s[c] < o.umbral) aF += ar; }
+  const espejo = Uint8Array.from(cr.old, (v) => fu.espejo[v]); let nEsp = 0; for (const e of espejo) nEsp += e;
+  let aT = 0; let aF = 0; let aE = 0; const c3 = [0, 0, 0];
+  for (let q = 0; q < cr.F.length / 3; q++) {
+    const [a, b, c] = [cr.F[q * 3], cr.F[q * 3 + 1], cr.F[q * 3 + 2]]; const ar = 0.5 * normalOf(cr.X, a, b, c, c3); aT += ar;
+    if (cr.s[a] < o.umbral || cr.s[b] < o.umbral || cr.s[c] < o.umbral) {
+      aF += ar;
+      // Rellenado con el reflejo: sus tres vértices son medidos o espejo, y alguno es espejo.
+      const ok = (v) => cr.s[v] >= o.umbral || espejo[v]; if (ok(a) && ok(b) && ok(c)) aE += ar;
+    }
+  }
   let inAnch = 0; let inTot = 0; for (let i = 0; i < cr.m; i++) if (insidePolygon(poly, cr.X[i * 3], cr.X[i * 3 + 1])) { inTot++; if (cr.s[i] >= o.umbral) inAnch++; }
   const positions = toWorld(cr.X, marco);
   const normals = rotateDirs(vertexNormals(cr.X, cr.F), marco);
@@ -577,6 +656,13 @@ export function completarRelieve(input, opciones = {}, onProgress = () => {}) {
     pct_anclados_contorno: inTot ? inAnch / inTot : 0, pct_anclados: anchoredIds.length / cr.m,
     control: { fraccion: control, radio: o.controlRadio, minimo: o.controlMin },
     area_rellenada: aT ? aF / aT : 0,
+    simetria: {
+      usada: !!mir, motivo: plano && !plano.usable ? plano.motivo : (o.simetria ? null : 'desactivada'),
+      asimetria_pct_ancho: plano ? +(100 * plano.asimetria).toFixed(2) : null, parejas: plano ? +plano.parejas.toFixed(3) : null,
+      giro_grados: plano ? +plano.giro.toFixed(1) : null,
+      pct_espejo: nEsp / cr.m, area_espejo: aT ? aE / aT : 0,
+      confianza: input.confianza ? { usada: confUsada, minimo: o.confMin, caras_medidas: Ft.length / Fc.length } : null,
+    },
     tiempos: { ...tiempos, total: +((now() - T0) / 1000).toFixed(3) },
   };
   onProgress('listo', 1);
@@ -584,6 +670,10 @@ export function completarRelieve(input, opciones = {}, onProgress = () => {}) {
     estado, positions, faces: cr.F, normals, similitud: Float32Array.from(cr.s),
     // Vértices que tomaron el relieve medido en la fusión (con fusion 'similitud' coincide con s ≥ umbral).
     anclados: Uint8Array.from(cr.old, (v) => fu.anchored[v]),
+    // Vértices que tomaron el reflejo de la otra mitad (no cuentan como medidos en ningún control).
+    espejo,
+    // Plano de simetría en coordenadas de la captura (null si no se usó), para la textura.
+    simetria: mir ? { plano: planeEnMundo(plano, marco), planoLocal: { n: plano.n, d: plano.d }, asimetria: plano.asimetria } : null,
     molde: { positions: toWorld(nr.Vd, marco), faces: mold.faces },
     marco, local: { positions: cr.X, contorno: poly }, metricas, avisos,
   };
