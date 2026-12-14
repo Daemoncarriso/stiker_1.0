@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <!-- La misma política de seguridad estricta que index.html. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Pruebas del completado del rostro · FaceOverlay</title>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="pruebas-completado.js"></script>
+</head>
+<body>
+  <header class="app-header"><div class="brand"><img src="icons/icon.svg" alt="" width="36" height="36"><span class="brand-name">Pruebas del completado del rostro</span></div></header>
+  <main id="main">
+    <p><a class="back-link" href="rostro3d.html">← Volver a Rostro 3D</a></p>
+    <section class="card" aria-labelledby="h-tools">
+      <h1 id="h-tools">1. Herramientas</h1>
+      <p class="hint">Comprueba las piezas de cálculo (sistemas lineales, triangulación, búsqueda del punto más cercano, inpainting) contra resultados conocidos. Tarda unos segundos.</p>
+      <div class="actions"><button id="run-tools" class="btn btn-primary" type="button">Ejecutar pruebas</button></div>
+      <div id="tools-summary" class="msg" role="status" hidden></div>
+      <ul id="tools-list"></ul>
+    </section>
+    <section class="card" aria-labelledby="h-cases">
+      <h2 id="h-cases">2. Casos sintéticos</h2>
+      <p class="hint">Seis rostros artificiales de forma conocida (normal, normales invertidas, ojos y boca abiertos, zona dañada, sin textura y muy degradado), girados 25° y 10°. Cada caso completa el relieve y la textura y compara con la forma real. Tarda varios minutos; la página puede no responder mientras calcula.</p>
+      <div class="actions"><button id="run-cases" class="btn btn-primary" type="button">Ejecutar los 6 casos</button></div>
+      <div id="cases-summary" class="msg" role="status" hidden></div>
+      <ul id="cases-list"></ul>
+      <div id="cases-images"></div>
+      <details><summary>Métricas completas (JSON)</summary><pre id="cases-json"></pre></details>
+    </section>
+  </main>
+</body>
+</html>

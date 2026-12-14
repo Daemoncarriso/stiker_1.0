@@ -5,12 +5,15 @@
  * cada uno, pide la reconstrucción al motor (rostro3d-motor.js, en un Web Worker), que superpone
  * los resultados, y prepara los archivos:
  *   face_mesh.glb · face_texture.png · face_uv.png · reconstruction.json
+ * Si se pide, completa el relieve y la textura del rostro (completado-*.js) y añade:
+ *   rostro_texturizado.glb · rostro_color_vertice.glb · rostro_textura.png · rostro_mapa_metodos.png ·
+ *   rostro_molde_ajustado.glb · rostro_informe.json
  *
  * Es independiente de app.js: no comparte estado con el flujo de superposición.
  */
 import { createEngine, installNetworkGuard, ASSETS } from './worker.js';
 import {
-  N_LM, REGIONS, ZONES, codedError, parseCanonicalMesh, selectFrames, sharpnessOf, thumbOf, coveredShare, reconstruct, buildGlb, validateGlb, buildZip,
+  N_LM, REGIONS, ZONES, codedError, parseCanonicalMesh, selectFrames, sharpnessOf, thumbOf, coveredShare, reconstruct, completeFace, vertexNormals, buildGlb, validateGlb, buildZip,
 } from './rostro3d-motor.js';
 import { FaceViewer } from './rostro3d-visor.js';
 
@@ -355,10 +358,25 @@ async function readSelected(sel, signal, progress) {
 /** Ejecuta el motor en un Worker; si el navegador no lo admite, en la página. */
 function runEngine(input, signal, progress) {
   const many = new Set(input.views.map((v) => v.video)).size > 1;
-  const label = { shape: (p) => (p > 0.42 ? (many ? 'Superponiendo los modelos y afinando la superficie…' : 'Afinando la superficie…') : many ? 'Calculando la forma de cada video…' : 'Calculando la forma 3D…'), mesh: () => 'Construyendo la malla…', texture: () => 'Combinando la piel de todos los fotogramas…', light: () => 'Calculando sombras y brillo de la piel…' };
-  const report = (stage, p) => progress({ shape: 0.75 * p, mesh: 0.75, texture: 0.76 + 0.2 * p, light: 0.97 }[stage], label[stage](p));  return new Promise((resolve, reject) => {
+  const label = {
+    shape: (p) => (p > 0.42 ? (many ? 'Superponiendo los modelos y afinando la superficie…' : 'Afinando la superficie…') : many ? 'Calculando la forma de cada video…' : 'Calculando la forma 3D…'),
+    mesh: () => 'Construyendo la malla…', texture: () => 'Combinando la piel de todos los fotogramas…', light: () => 'Calculando sombras y brillo de la piel…',
+    complete: (p) => (p < 0.05 ? 'Completando el rostro: preparando el molde…' : p < 0.6 ? 'Completando el rostro: ajustando el molde a tu cara…' : p < 0.63 ? 'Completando el rostro: uniendo lo medido con el molde…' : 'Completando el rostro: creando la textura nueva…'),
+  };
+  // Con el completado, la reconstrucción ocupa el 70 % de la barra y el completado el resto.
+  const k = input.completar ? 0.7 : 1;
+  const at = { shape: (p) => 0.75 * k * p, mesh: () => 0.75 * k, texture: (p) => (0.76 + 0.2 * p) * k, light: () => 0.97 * k, complete: (p) => 0.7 + 0.29 * p };
+  const report = (stage, p) => progress(at[stage](p), label[stage](p));
+  return new Promise((resolve, reject) => {
     let worker; let alive = false;
-    const local = async () => { report('shape', 0); await sleep(30); try { resolve(reconstruct(input)); } catch (e) { reject(e); } };
+    const local = async () => {
+      report('shape', 0); await sleep(30);
+      try {
+        const r = reconstruct(input);
+        if (input.completar) { report('complete', 0); await sleep(30); r.completion = completeFace(r, input.canonical); }
+        resolve(r);
+      } catch (e) { reject(e); }
+    };
     try { worker = new Worker(new URL('./rostro3d-motor.js', import.meta.url), { type: 'module' }); } catch { local(); return; }
     const stop = () => { worker.terminate(); reject(signal.reason); };
     signal.addEventListener('abort', stop);
@@ -426,6 +444,73 @@ function drawUvMap(canonical, size = 2048) {
   ctx.font = `600 ${38 * u}px system-ui, sans-serif`; ctx.textBaseline = 'middle';
   parts.forEach(([name, color], i) => { const y = (50 + i * 54) * u; ctx.fillStyle = color; ctx.fillRect(36 * u, y - 14 * u, 28 * u, 28 * u); ctx.fillStyle = '#0f172a'; ctx.fillText(name, 80 * u, y); });
   return c;
+}
+
+/* =================================================================== completado del rostro */
+
+const COMPLETION_NOTICE = {
+  calidad_insuficiente: (c) => `No se completó el rostro: solo el ${nf((c.relieve.control?.fraccion || 0) * 100, 0)} % de la captura quedó bien anclado al molde (hace falta el 70 %). Se muestra la captura original.`,
+  sin_textura: () => 'Se completó el relieve, pero no la textura. Se muestra la captura original.',
+  error: (c) => `No se pudo completar el rostro (${c.error.message}). Se muestra la captura original.`,
+};
+
+/** RGBA → lienzo, para crear PNG con el navegador. */
+function rgbaCanvas({ data, size }) {
+  const { c, ctx } = canvasOf(size, size);
+  ctx.putImageData(new ImageData(data instanceof Uint8ClampedArray ? data : new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength), size, size), 0, 0);
+  return c;
+}
+
+/**
+ * Archivos del rostro completado. Si el completado no alcanzó la calidad (o falló), solo hay informe
+ * y molde, y el visor se queda con la captura original.
+ */
+async function completionFiles(c) {
+  const ok = c.estado === 'ok';
+  const files = {}; const enc = (o) => new TextEncoder().encode(JSON.stringify(o, null, 2));
+  let view = null;
+  if (c.molde) {
+    const mp = Float32Array.from(c.molde.positions); const mf = Uint32Array.from(c.molde.faces);
+    const mold = buildGlb({ positions: mp, normals: Float32Array.from(vertexNormals(mp, mf)), faces: mf, colors: new Float32Array(mp.length).fill(0.72), name: 'mold' });
+    validateGlb(mold); files['rostro_molde_ajustado.glb'] = [mold, 'model/gltf-binary'];
+  }
+  if (ok) {
+    const { png, flat } = textureCanvases(c.texture);
+    const bump = rgbaCanvas(c.detail);
+    const glb = buildGlb({
+      ...c, image: await bytesOf(await toBlob(flat, 'image/jpeg', 0.93)), mime: 'image/jpeg',
+      relief: await bytesOf(await toBlob(bump, 'image/jpeg', 0.9)), reliefMime: 'image/jpeg',
+      ormImage: await bytesOf(await toBlob(rgbaCanvas(c.orm), 'image/png')), ormMime: 'image/png', name: 'face_completed',
+    });
+    validateGlb(glb);
+    const vcol = buildGlb({ positions: c.positions, normals: c.normals, faces: c.faces, colors: c.colors, name: 'face_completed' });
+    validateGlb(vcol);
+    files['rostro_texturizado.glb'] = [glb, 'model/gltf-binary'];
+    files['rostro_color_vertice.glb'] = [vcol, 'model/gltf-binary'];
+    files['rostro_textura.png'] = [await bytesOf(await toBlob(png, 'image/png')), 'image/png'];
+    files['rostro_mapa_metodos.png'] = [await bytesOf(await toBlob(rgbaCanvas(c.mapa), 'image/png')), 'image/png'];
+    png.width = 0;
+    view = { mesh: c, flat, bump };
+  }
+  const t = c.textura; const rel = c.relieve;
+  const summary = {
+    status: c.estado, error: c.error || null, time_s: round(c.segundos || 0, 1),
+    ...(rel ? {
+      anchored_ratio: round(rel.pct_anclados, 3), anchored_ratio_inside_contour: round(rel.pct_anclados_contorno, 3),
+      capture_control_ratio: round(rel.control.fraccion, 3), filled_area_ratio: round(rel.area_rellenada, 3),
+      vertices: rel.resultado.vertices, triangles: rel.resultado.triangulos,
+    } : {}),
+    ...(t ? { texture_methods_pct: { transfer: t.pct_transferencia, inpainting: t.pct_inpainting, triplanar: t.pct_triplanar }, texture_size: t.resolucion } : {}),
+  };
+  const informe = {
+    module: 'face-completion', version: 1, estado: c.estado, error: c.error || null, avisos: c.avisos || [],
+    unidades: 'Distancias del relieve en fracciones del ancho de la cara (ancho = 1). Texturas en píxeles.',
+    umbral_similitud: 0.7, relieve: rel || null, textura: t || null, segundos: round(c.segundos || 0, 1),
+    archivos: [...Object.keys(files), 'rostro_informe.json'], privacy_notice: PRIVACY,
+  };
+  files['rostro_informe.json'] = [enc(informe), 'application/json'];
+  summary.files = Object.keys(files);
+  return { files, summary, view, notice: ok ? null : (COMPLETION_NOTICE[c.estado] || COMPLETION_NOTICE.error)(c) };
 }
 
 /* =================================================================== informe */
@@ -496,7 +581,7 @@ async function start() {
   const t0 = performance.now();
   clearResult();
   $('run-idle').hidden = true; $('run-active').hidden = false; $('run-msg').hidden = true; $('fail-actions').hidden = true;
-  document.querySelector('.run-consent').disabled = true; $('video-input').disabled = true; $('video-list').classList.add('locked');
+  document.querySelector('.run-consent').disabled = true; document.querySelector('.run-options').disabled = true; $('video-input').disabled = true; $('video-list').classList.add('locked');
   video.pause(); video.controls = false;
   setProgress(0, 'Preparando…');
   await lockScreen();
@@ -544,7 +629,8 @@ async function start() {
     };
     const faceHeight = picked[0].faceHeight;
     const textureSize = faceHeight >= 450 ? 2048 : 1024; // más resolución no añadiría detalle
-    const r = await runEngine({ views: views.map(({ t, ...v }) => v), mainIndex: 0, canonical, textureSize }, signal, (p, t) => setProgress(0.6 + 0.36 * p, t));
+    const completar = $('c-complete').checked;
+    const r = await runEngine({ views: views.map(({ t, ...v }) => v), mainIndex: 0, canonical, textureSize, completar }, signal, (p, t) => setProgress(0.6 + 0.36 * p, t));
     r.faceHeight = faceHeight;
     setProgress(0.97, 'Creando los archivos…');
     await sleep(0);
@@ -574,11 +660,20 @@ async function start() {
       shape_difference_mm: r.differences.map((d) => ({ videos: [d.a + 1, d.b + 1], median: round(d.mm) })),
     };
     report.files = ['face_mesh.glb', 'face_texture.png', 'face_uv.png', 'reconstruction.json'];
+    const extra = r.completion ? await completionFiles(r.completion) : null;
+    if (extra) {
+      report.completion = extra.summary;
+      report.files.push(...Object.keys(extra.files));
+      if (extra.summary.status !== 'ok') report.warnings.push(extra.notice);
+    }
     report.processing_time_s = round((performance.now() - t0) / 1000, 1);
     const json = new TextEncoder().encode(JSON.stringify(report, null, 2));
     signal.throwIfAborted && signal.throwIfAborted();
     setProgress(1, 'Listo');
-    showResult({ report, mesh: r, flat, bump, files: { 'face_mesh.glb': [glb, 'model/gltf-binary'], 'face_texture.png': [texturePng, 'image/png'], 'face_uv.png': [uvPng, 'image/png'], 'reconstruction.json': [json, 'application/json'] } });
+    showResult({
+      report, original: { mesh: r, flat, bump }, completed: extra && extra.view,
+      files: { 'face_mesh.glb': [glb, 'model/gltf-binary'], 'face_texture.png': [texturePng, 'image/png'], 'face_uv.png': [uvPng, 'image/png'], 'reconstruction.json': [json, 'application/json'], ...(extra ? extra.files : {}) },
+    });
   } catch (e) {
     if (signal.aborted) {
       showMsg($('run-msg'), 'info', 'Reconstrucción cancelada. Puedes volver a intentarlo cuando quieras.');
@@ -597,7 +692,7 @@ async function start() {
     try { if (wake) await wake.release(); } catch { /* ya liberado */ }
     wake = null;
     video.controls = true;
-    document.querySelector('.run-consent').disabled = false; $('video-input').disabled = false; $('video-list').classList.remove('locked');
+    document.querySelector('.run-consent').disabled = false; document.querySelector('.run-options').disabled = false; $('video-input').disabled = false; $('video-list').classList.remove('locked');
     renderVideos();
     $('run-idle').hidden = false; $('run-active').hidden = true;
     updateStart();
@@ -606,8 +701,15 @@ async function start() {
 
 /* =================================================================== resultado */
 
+function completionLine(c) {
+  if (c.status === 'ok') return `Sí · ${nf(c.anchored_ratio * 100, 0)} % anclado a lo medido · ${nf(c.filled_area_ratio * 100, 0)} % del área rellenado · textura: ${nf(c.texture_methods_pct.transfer, 0)} % medida, ${nf(c.texture_methods_pct.inpainting, 0)} % rellenada, ${nf(c.texture_methods_pct.triplanar, 0)} % piel copiada`;
+  if (c.status === 'calidad_insuficiente') return `No: calidad insuficiente (${nf((c.capture_control_ratio || 0) * 100, 0)} % anclado; hace falta el 70 %)`;
+  return c.status === 'sin_textura' ? 'Solo el relieve (sin textura): se muestra la captura original' : 'No: falló el cálculo';
+}
+
 function clearResult() {
   if (state.viewer) { state.viewer.destroy(); state.viewer = null; }
+  state.meshes = null;
   // Un lienzo conserva su contexto WebGL: se cambia por uno nuevo para el próximo modelo.
   const old = $('viewer'); old.replaceWith(old.cloneNode(false));
   for (const u of state.resultUrls.splice(0)) freeUrl(u);
@@ -628,10 +730,28 @@ function drawMatrix({ zones, visible_by_video: rows, visible_combined: all }) {
   $('matrix-box').hidden = rows.length < 2;
 }
 
-function showResult({ report, mesh, flat, bump, files }) {
+/**
+ * Pone una malla en el visor. Con keep, conserva el giro, el zoom y el modo del visor anterior: al
+ * cambiar entre el rostro completado y la captura original no cambian ni la cámara ni la luz.
+ */
+function mountViewer({ mesh, flat, bump }, keep = null) {
+  if (state.viewer) state.viewer.destroy();
+  const old = $('viewer'); const canvas = old.cloneNode(false); old.replaceWith(canvas);
+  const viewer = new FaceViewer(canvas);
+  if (keep) Object.assign(viewer, keep);
+  let shown = false;
+  try { shown = viewer.load({ ...mesh, image: flat, reliefImage: bump }); } catch (e) { console.warn('[Rostro 3D] Visor no disponible:', e); }
+  state.viewer = viewer;
+  return shown;
+}
+
+function showResult({ report, original, completed, files }) {
   const link = (id, blob) => { const u = makeUrl(blob); state.resultUrls.push(u); $(id).href = u; return u; };
   const blobs = Object.fromEntries(Object.entries(files).map(([n, [b, type]]) => [n, new Blob([b], { type })]));
   link('dl-glb', blobs['face_mesh.glb']); link('dl-json', blobs['reconstruction.json']);
+  const extra = [['dl-c-glb', 'rostro_texturizado.glb'], ['dl-c-vcol', 'rostro_color_vertice.glb'], ['dl-c-tex', 'rostro_textura.png'], ['dl-c-map', 'rostro_mapa_metodos.png'], ['dl-c-mold', 'rostro_molde_ajustado.glb'], ['dl-c-json', 'rostro_informe.json']];
+  for (const [id, name] of extra) { const a = $(id); a.hidden = !blobs[name]; if (blobs[name]) link(id, blobs[name]); else a.removeAttribute('href'); }
+  $('completion-files').hidden = !extra.some(([, n]) => blobs[n]);
   $('img-texture').src = link('dl-texture', blobs['face_texture.png']);
   $('img-uv').src = link('dl-uv', blobs['face_uv.png']);
   const zip = new Blob(buildZip(Object.entries(files).map(([n, [bytes]]) => ({ name: `salida_3d/${n}`, bytes }))), { type: 'application/zip' });
@@ -654,13 +774,15 @@ function showResult({ report, mesh, flat, bump, files }) {
     ['Giro de la cabeza', `${nf(report.quality.yaw_range_deg, 0)}° de lado a lado · ${nf(report.quality.pitch_range_deg, 0)}° arriba y abajo`],
     ['Malla', `${nf(report.mesh.vertices, 0)} vértices · ${nf(report.mesh.triangles, 0)} triángulos`],
     ['Textura', `${report.texture.width}×${report.texture.height} · ${nf(report.texture.coverage * 100, 0)} % visible en los videos`],
+    ...(report.completion ? [['Rostro completado', completionLine(report.completion)]] : []),
     ['Tiempo de proceso', `${nf(report.processing_time_s, 0)} s`],
   ]);
   drawMatrix(report.fusion);
   $('sec-result').hidden = false;
-  const viewer = new FaceViewer($('viewer'));
-  let shown = false;
-  try { shown = viewer.load({ ...mesh, image: flat, reliefImage: bump }); } catch (e) { console.warn('[Rostro 3D] Visor no disponible:', e); }
+  state.meshes = { original, completed: completed || null };
+  $('mesh-choice').hidden = !completed;
+  document.querySelector('input[name="mesh-choice"][value="completed"]').checked = true;
+  const shown = mountViewer(completed || original);
   const q = report.quality.confidence;
   $('share-firm').textContent = `(${nf(q.measured_twice * 100, 0)} %)`;
   $('share-single').textContent = `(${nf(q.measured_once * 100, 0)} %)`;
@@ -669,8 +791,8 @@ function showResult({ report, mesh, flat, bump, files }) {
   $('precision-tip').textContent = weakest[1] < 0.5
     ? `La zona menos medida es «${weakest[0].toLowerCase()}». Para mejorarla, graba otro video en el que se vea bien, girando la cabeza hacia ese lado.`
     : 'Todas las zonas tienen al menos una medida. Las amarillas mejoran con otro video que las muestre desde otro ángulo.';
-  state.viewer = viewer;
   $('viewer').closest('figure').hidden = !shown; document.querySelector('.viewer-actions').hidden = !shown;
+  if (!shown) $('mesh-choice').hidden = true;
   for (const id of ['view-relief', 'view-precision']) $(id).setAttribute('aria-pressed', 'false');
   $('precision-box').hidden = true;
   $('h-result').focus({ preventScroll: true });
@@ -689,6 +811,13 @@ for (const c of ['c-own', 'c-use']) $(c).addEventListener('change', updateStart)
 $('start').addEventListener('click', start);
 $('cancel').addEventListener('click', () => state.job && state.job.abort(new DOMException('Cancelado', 'AbortError')));
 $('view-front').addEventListener('click', () => state.viewer && state.viewer.front());
+for (const r of document.querySelectorAll('input[name="mesh-choice"]')) {
+  r.addEventListener('change', (e) => {
+    const m = state.meshes; if (!m || !m.completed || !e.target.checked) return;
+    const v = state.viewer; const keep = v ? { yaw: v.yaw, pitch: v.pitch, zoom: v.zoom, mode: v.mode, auto: false } : null;
+    mountViewer(e.target.value === 'original' ? m.original : m.completed, keep);
+  });
+}
 /** «Ver solo el relieve» y «Ver precisión» se excluyen: pulsar uno apaga el otro. */
 for (const [id, mode] of [['view-relief', 1], ['view-precision', 2]]) {
   $(id).addEventListener('click', (e) => {

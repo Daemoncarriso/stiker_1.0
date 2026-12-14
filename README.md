@@ -169,6 +169,11 @@ faceoverlay/
 ├── rostro3d-motor.js       Rostro 3D: cálculo de la forma, la malla y la textura (Web Worker)
 ├── rostro3d-visor.js       Rostro 3D: visor WebGL
 ├── pruebas-3d.html / .js   Pruebas de Rostro 3D (se abren en el navegador)
+├── completado-malla.js     Completado del rostro: herramientas (Cholesky por bloques, BVH, Delaunay, Telea…)
+├── completado-relieve.js   Completado del rostro, parte A: molde ajustado y fusión con el relieve medido
+├── completado-texturizado.js  Completado del rostro, parte B: UV nuevas y textura continua
+├── completado-sintetico.js Rostros artificiales de forma conocida para las pruebas del completado
+├── pruebas-completado.html / .js  Pruebas del completado (se abren en el navegador)
 ├── recorte.html            Página «Recorte y stickers»
 ├── recorte.js              Recorte: elección de la imagen, sticker, descargas
 ├── recorte-motor.js        Recorte: modelo de segmentación, afinado del borde y sticker (Web Worker)
@@ -484,6 +489,104 @@ columna **Fusión**, graba otro video que la muestre.
 
 Para abrir el modelo en Blender: *Archivo → Importar → glTF 2.0*.
 
+Con **Completar relieve y textura del rostro** activado (lo está por defecto) se añaden:
+
+| Archivo | Contenido |
+|---|---|
+| `rostro_texturizado.glb` | Solo el rostro, completado: UV nuevas (`TEXCOORD_0`), textura nueva, relieve fino y ORM, en las mismas unidades (metros) y ejes que `face_mesh.glb` |
+| `rostro_color_vertice.glb` | La misma malla con color por vértice (`COLOR_0`) y sin texturas: versión liviana. En glTF `COLOR_0` multiplica la textura, por eso no va en el archivo anterior |
+| `rostro_textura.png` | La textura nueva |
+| `rostro_mapa_metodos.png` | De dónde sale cada texel: rojo = color medido, verde = relleno (inpainting), azul = piel copiada (triplanar) |
+| `rostro_molde_ajustado.glb` | El molde ya ajustado, antes de unirlo con lo medido (para depurar) |
+| `rostro_informe.json` | Métricas del relieve por etapa, % de vértices con similitud ≥ 0,70, área rellenada, % de texeles por método, estado y tiempos |
+
+`reconstruction.json` resume el resultado en `completion` (`status`: `ok`, `calidad_insuficiente`,
+`sin_textura` o `error`). Si no es `ok`, solo se añaden el informe y el molde, y el visor muestra la
+captura original.
+
+### Completar relieve y textura
+
+Rellena lo que la captura no midió bien y hace una textura nueva sin manchas. En el visor, el
+selector **Rostro completado / Captura original** cambia de modelo sin mover la cámara ni la luz.
+
+**Relieve (parte A, `completado-relieve.js`):**
+
+1. Marco local: el eje de menor varianza es la profundidad, el ancho de la cara vale 1 y arriba es +Y.
+2. El borde más largo es el contorno; los demás, huecos.
+3. Molde. El módulo, por defecto, usa un casquete de elipsoide (semiejes 0,52 · 0,76 · 0,66),
+   muestreado con Poisson y triangulado con Delaunay, recortado al contorno + 3 %: unos 8 000
+   vértices. **En la app, el molde es la cara promedio de MediaPipe** (la misma de la que parte la
+   malla), escalada al ancho y al alto de la captura y con las aristas de más del 2,2 % del ancho
+   partidas: unos 12 000 vértices. El motivo está en «Resultados con una captura real».
+4. ICP rígido con escala (Umeyama) y después ICP no rígido de Amberg con rigidez 20 → 0,15 en 8 etapas.
+   Cada iteración resuelve el sistema disperso exacto (Cholesky por bloques 4×4, orden por disección
+   anidada).
+5. Similitud por vértice: s = cos(ángulo entre normales) / (1 + (d/σ)²). Si una etapa baja el % de
+   vértices con s ≥ 0,70, se deshace.
+6. Fusión: donde s ≥ 0,70 manda lo medido; el resto es molde, con una transición de 4 aristas.
+7. Recorte al contorno + margen y borde limpio (un disco, sin triángulos volteados).
+8. Control final: al menos el 70 % de la superficie medida debe tener un vértice anclado a menos del
+   1 % del ancho de la cara. Si no, `calidad_insuficiente` y se usa la captura original.
+
+**Textura (parte B, `completado-texturizado.js`):**
+
+1. Color por vértice desde la textura original y difusión armónica hacia los huecos.
+2. UV nuevas en un disco (Tutte), orientadas como la cara y con 3 % de margen.
+3. Horneado: un texel es «real» si su triángulo está anclado y el texel original se midió (lo que la
+   app rellenó con color liso cuenta como hueco). Los huecos se rellenan con Telea.
+4. Lejos del borde, el detalle de piel sale de un parche medido repetido en espejo en 3 planos
+   (triplanar) sobre el tono del color por vértice, mezclado con Telea entre 4 y 24 px (por cada 1024).
+
+**Diferencias con los scripts de referencia** (cada una se puede quitar con una opción):
+
+| Cambio | Por qué | Opción |
+|---|---|---|
+| Ancla con s ≥ 0,70 (el script usa ángulo < 60°, lejos del borde y d < 5 × mediana) | Lo pide la tarea | `fusion: 'cobertura'` |
+| En la app, el molde es la cara promedio, no el elipsoide | Con el elipsoide la nariz quedaba 2 cm más corta (ver abajo) | `completeFace(r)` sin la cara promedio usa el elipsoide |
+| El tono del triplanar sale del color por vértice, no de Telea desenfocado | En huecos grandes Telea deja pliegues en forma de rombo donde se encuentran los frentes | `compatReferencia: true` |
+| Al parche se le quita la pendiente de luz antes del pasa-altos | Si no, el mosaico en espejo repite la pendiente como manchas | `compatReferencia: true` |
+| Al elegir el parche se penalizan los bordes fuertes (peso 20 × fracción de texeles con gradiente > 4 × el típico), y su pasa-altos pasa por un limitador suave (t·tanh(d/t), t = 3 desviaciones robustas) | Con la captura real, el parche más uniforme rozaba el pliegue de la aleta de la nariz y el mosaico lo repetía en la frente | `bordesParche: 0`, `compatReferencia: true` |
+| La mezcla se mide hasta el texel real más cercano (el script, hasta cualquier texel que no sea hueco) | Lo pide la tarea | `compatReferencia: true` |
+| El punto más cercano es exacto (BVH sobre triángulos), no 250 000 muestras | Más preciso y sin memoria extra | — |
+
+Comparado con los scripts (mismo molde y misma entrada, en Python con numpy, scipy, trimesh y OpenCV):
+
+| Medida | Python | Este módulo | Diferencia |
+|---|---|---|---|
+| % de vértices con s ≥ 0,70 | 93,18 % | 93,28 % | 0,1 % |
+| Similitud media | 0,9963 | 0,9960 | 0,04 % |
+| RMS final hasta la superficie | 0,1054 % del ancho | 0,1038 % del ancho | 1,5 % |
+| Molde ajustado: distancia entre los dos | — | — | media 0,26 % del ancho (0,4 mm) |
+| % texeles transferencia / inpainting / triplanar | 73,69 / 11,61 / 14,69 | 73,87 / 11,62 / 14,51 | ≤ 1,2 % |
+| Texeles reales que coinciden | — | — | 99,7 % (diferencia media 0,47/255) |
+| Telea frente a `cv2.inpaint` (radio 6) | error 4,88/255 | error 4,68/255 | 4 % (diferencia media 1,1/255) |
+
+### Resultados con una captura real
+
+Con la captura del video de prueba (`face_mesh.glb`, 7 257 vértices), medido en un PC:
+
+| Medida | Molde de elipsoide (la tarea) | Molde de cara promedio (la app) |
+|---|---|---|
+| Punta de la nariz (profundidad, en anchos de cara; captura 0,377) | 0,243: **2 cm más corta** | 0,375 |
+| Distancia de la superficie medida al resultado: media / p95 | 0,78 / 4,6 mm | 0,21 / 1,1 mm |
+| Superficie medida a más de 1 mm del resultado | 9,6 % | 5,2 % (solo en el borde del contorno y las esquinas del mentón) |
+| Vértices con s ≥ 0,70 | 79 % | 98 % |
+| Control final (mínimo 70 %) | 84 % | 94 % |
+| Tiempo del relieve | 36 s | 54–57 s |
+
+El ICP no rígido de Amberg solo acerca cada vértice del molde a su punto más cercano de la captura.
+El elipsoide no tiene nariz, así que ningún vértice «reclama» la punta: el molde se queda pegado a
+los lados de la nariz y el control final no lo detecta (pide el 70 %, y lo que quedó sin alcanzar
+fue el 16 % de la superficie). El script de referencia hace lo mismo. Con la cara sintética de las pruebas no
+se nota, porque su nariz es más baja. Las pruebas automáticas siguen usando el elipsoide, como pide
+la tarea; la app pasa la cara promedio como plantilla (`plantilla` con `colocacion: 'rostro'`).
+
+Textura con la misma captura (2048 px): 92 % de texeles medidos, 3 % rellenados con Telea y 6 % de
+piel copiada, en 8–9 s. Diferencia de tono entre la piel copiada y su entorno: p95 4,0/255. Antes de
+penalizar los bordes al elegir el parche era de 16,6/255, y se veía el pliegue de la nariz repetido
+en la frente. Lo que ya venía mal en la captura (una mancha blanca en una mejilla y rayas en el borde,
+donde el video ve la cara muy de lado) cuenta como medido y se conserva.
+
 ### Cómo funciona
 
 1. **Análisis.** Toma fotogramas de cada video (hasta 180 con uno, 120 por video con dos) y detecta
@@ -554,6 +657,13 @@ permite publicarlo en GitHub. El módulo no añade dependencias.
 - Las sombras se atenúan, pero no desaparecen: los brillos y las sombras fuertes se ven en el modelo.
 - Las zonas tapadas en todos los videos, por pelo o gafas, se rellenan con un color liso.
 - Mantén la pestaña visible mientras trabaja. Si la ocultas, se pausa.
+- **Completar relieve y textura** rellena con una forma y una piel **genéricas**: los huecos toman la
+  forma de la cara promedio y el color de la piel de alrededor. No recupera lo que no se grabó.
+  `rostro_mapa_metodos.png` muestra qué es medido y qué es relleno.
+- El completado tarda alrededor de 1 minuto en un PC (54–57 s el relieve y 8–10 s la textura a
+  2048 px). En un teléfono puede tardar 2 o 3 veces más; si se queda corto, desactiva la casilla.
+- En el borde del contorno y en las esquinas del mentón el resultado puede quedar a 1–2 mm de lo
+  medido, porque ahí la similitud no llega a 0,70 y manda el molde.
 
 ### Privacidad
 
@@ -567,6 +677,26 @@ hasta que los descargas.
 Abre `pruebas-3d.html` y pulsa **Ejecutar pruebas**. Comprueba el motor con una cara artificial de
 forma conocida, también fusionando dos videos que muestran lados distintos. En la misma página puedes elegir tu `salida_3d.zip` para verificar que el GLB es
 válido, que las imágenes tienen una resolución correcta y que el informe está completo.
+
+Para el completado, abre `pruebas-completado.html`:
+
+- **Herramientas** (8 pruebas): Delaunay, Cholesky por bloques, difusión armónica, punto más
+  cercano, Umeyama, partido de aristas, distancia al píxel conocido y Telea.
+- **Casos sintéticos** (6): normal, normales invertidas, ojos y boca abiertos, zona dañada con ruido,
+  sin UV ni textura y muy degradada. Cada uno comprueba los criterios de la tarea: anclaje ≥ 70 %,
+  distancia en zonas ancladas (media ≤ 0,5 mm, p95 ≤ 1 mm), error en huecos y zona dañada ≤ 1,5 mm,
+  nada fuera del contorno, disco válido, color ≤ 3/255, costuras ≤ 1,5 × el gradiente interior,
+  sin espejo ni giro, parche ≤ 5/255 y tiempos.
+
+Dos cosas de las pruebas que conviene saber:
+
+- La cara sintética tiene **globos oculares** (un relieve de 7 mm bajo los ojos abiertos). Al
+  principio tenía un hoyo de 1 cm en su lugar y el error en los ojos abiertos era de unos 5 mm: ningún
+  relleno lo podía recuperar (con relleno armónico salía 4,8 mm; con biarmónico, 4,1 mm). Con los
+  globos oculares, más parecido a una cara real, el error es de 1,1 mm.
+- La textura sintética tiene poros (ruido de ±7 en luminancia). Sobre un color perfectamente liso,
+  el relleno de Telea deja una rugosidad de ±1/255 (la misma que `cv2.inpaint`), que en la frontera
+  daba una relación de costura de 1,86 aunque no hubiera ningún salto de color.
 
 ## Recorte y stickers
 

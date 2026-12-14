@@ -210,8 +210,24 @@ async function zipTests(file) {
       assert(w === h && validSide(w), `resolución inesperada: ${w}×${h}`);
       return `${w}×${h}`;
     }]),
+    ['Los archivos del rostro completado son válidos', async () => {
+      if (!files.has('rostro_informe.json')) { assert(!report.completion, 'el informe habla de un completado, pero falta rostro_informe.json'); return 'no se pidió el completado'; }
+      const inf = JSON.parse(new TextDecoder().decode(need('rostro_informe.json')));
+      assert(report.completion && report.completion.status === inf.estado, 'el estado no coincide con reconstruction.json');
+      const mold = validateGlb(need('rostro_molde_ajustado.glb')); assert(mold.colors, 'el molde no tiene color por vértice');
+      if (inf.estado !== 'ok') return `${inf.estado}: solo el informe y el molde`;
+      // validateGlb ya exige textura cuando hay UV; aquí, que la textura esté y que no lleve COLOR_0.
+      const tex = validateGlb(need('rostro_texturizado.glb')); assert(tex.image && !tex.colors && tex.relief && tex.orm, 'rostro_texturizado.glb no tiene textura, relieve fino y ORM (o lleva color por vértice)');
+      assert(tex.vertices === report.completion.vertices, 'el número de vértices no coincide con reconstruction.json');
+      const vc = validateGlb(need('rostro_color_vertice.glb')); assert(vc.colors && vc.vertices === tex.vertices, 'rostro_color_vertice.glb no tiene color por vértice');
+      for (const n of ['rostro_textura.png', 'rostro_mapa_metodos.png']) {
+        const [w, h] = await imageSize(need(n), 'image/png'); assert(w === h && w === inf.textura.resolucion, `${n}: resolución inesperada ${w}×${h}`);
+      }
+      return `ok · ${tex.vertices} vértices · ${fmtPct(report.completion.anchored_ratio)} anclado · textura ${inf.textura.resolucion} px`;
+    }],
   ]);
 }
+const fmtPct = (x) => `${Math.round(100 * x)} %`;
 
 $('run-engine').addEventListener('click', async (e) => { const b = e.currentTarget; b.disabled = true; try { await engineTests(); } finally { b.disabled = false; } });
 $('zip-input').addEventListener('change', async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) await zipTests(f); });

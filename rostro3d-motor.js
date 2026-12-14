@@ -22,6 +22,10 @@
  * Ejes de cámara: +X derecha, +Y abajo, +Z hacia delante.
  */
 
+import { completarRelieve } from './completado-relieve.js';
+import { texturizarRostro } from './completado-texturizado.js';
+import { triangleTree } from './completado-malla.js';
+
 export const N_LM = 468; // puntos de la malla (MediaPipe añade 10 del iris, que no se usan)
 
 /* =================================================================== regiones de la cara */
@@ -1613,6 +1617,9 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
     for (let i = S + 1; i < S * S - S - 1; i++) if (!inside[i]) for (const j of [i - 1, i + 1, i - S, i + S]) if (inside[j]) { add.push([i, j]); break; }
     for (const [i, j] of add) { inside[i] = 1; exp.copyWithin(i * 3, j * 3, j * 3 + 3); mask[i] = mask[j]; }
   }
+  // measured: 1 donde el color salió de los videos (dentro de la cara y sin relleno de piel). Lo usa
+  // el completado del rostro para no tomar como real lo que aquí se rellenó con color liso.
+  const measured = new Uint8Array(size * size);
   for (let y = 0; y < size; y++) {
     const gy = clamp((y + 0.5) / step - 0.5, 0, S - 1.001); const y0 = Math.floor(gy); const fy = gy - y0;
     for (let x = 0; x < size; x++) {
@@ -1623,6 +1630,7 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
       const bil = (A, d, j) => (A[i * d + j] * (1 - fx) + A[(i + 1) * d + j] * fx) * (1 - fy) + (A[(i + S) * d + j] * (1 - fx) + A[(i + S + 1) * d + j] * fx) * fy;
       const m1 = bil(mask, 1, 0);
       if (m1 > 0.002) for (let ch = 0; ch < 3; ch++) tex[p + ch] += (bil(exp, 3, ch) - tex[p + ch]) * m1;
+      if (m1 <= 0.5) measured[y * size + x] = 1;
     }
   }
   const detail = detailMap(tex, size, mask, S, eachTexel, fineFeature);
@@ -1630,7 +1638,7 @@ export function bakeTexture({ views, poses, cams, mainIndex, fine, coarse, sub, 
   let sr = 0; let sg = 0; let sb = 0;
   for (let i = 0; i < N_LM; i++) { sr += expectedCoarse[i * 3]; sg += expectedCoarse[i * 3 + 1]; sb += expectedCoarse[i * 3 + 2]; }
   return {
-    data: tex, size, coverage: covered / Math.max(1, area), cleaned: cleaned / Math.max(1, cells),
+    data: tex, size, measured, coverage: covered / Math.max(1, area), cleaned: cleaned / Math.max(1, cells),
     skin: [sr / N_LM, sg / N_LM, sb / N_LM].map(Math.round), views: use.length, detail,
     matrix: coverageMatrix(info, views, agree, canonical),
   };
@@ -1852,43 +1860,121 @@ export function reconstruct({ views, mainIndex = 0, canonical, textureSize = 204
   };
 }
 
+/* =================================================================== completado del rostro */
+
+/**
+ * Completado de relieve y texturizado del rostro (completado-relieve.js y completado-texturizado.js)
+ * sobre el resultado de reconstruct. Añade lo que el visor y los archivos necesitan (normales,
+ * tangentes, sombras de contacto, rugosidad, precisión, ORM y relieve fino en las UV nuevas).
+ * Nunca rompe la reconstrucción: si falla o la calidad no alcanza, devuelve el estado y el motivo,
+ * y la app se queda con la captura original.
+ */
+/**
+ * Molde para el completado: la cara promedio de MediaPipe (la misma de la que parte la malla), suavizada
+ * y subdividida igual. El casquete de elipsoide no tiene nariz y el ICP no rígido, que solo acerca cada
+ * vértice del molde a su punto más cercano, no llega a la punta (con una captura real se quedaba 2 cm
+ * corto); con la cara promedio, la nariz ya está en su sitio.
+ */
+export function faceTemplateOf(canonical) {
+  const sub = new Subdivider(canonical.faces, N_LM, 2);
+  return { positions: sub.smooth(canonical.positions), faces: sub.faces, colocacion: 'rostro' };
+}
+
+export function completeFace(r, canonical, onProgress = () => {}) {
+  const t0 = Date.now();
+  try {
+    const opciones = canonical ? { plantilla: faceTemplateOf(canonical) } : {};
+    const rel = completarRelieve({ positions: r.positions, faces: r.faces }, opciones, (stage, p) => onProgress(stage === 'ajuste' ? 0.05 + 0.55 * p : stage === 'listo' ? 0.62 : { molde: 0.01, rigido: 0.03, fusion: 0.6, control: 0.61 }[stage] ?? 0));
+    const out = { estado: rel.estado, relieve: rel.metricas, avisos: rel.avisos.slice(), similitud: rel.similitud, molde: rel.molde };
+    if (rel.estado !== 'ok') { out.segundos = (Date.now() - t0) / 1000; return out; }
+    const tex = texturizarRostro({
+      rostro: rel,
+      captura: {
+        positions: r.positions, faces: r.faces, uvs: r.uvs, texture: r.texture, measured: r.texture.measured,
+        extras: [{ data: r.texture.detail.data, size: r.texture.detail.size, neutro: [128, 128, 255, 255], tipo: 'normales' }],
+      },
+    }, { resolucion: r.texture.size }, (stage, p) => onProgress(0.63 + 0.32 * p));
+    if (tex.omitido) { out.estado = 'sin_textura'; out.avisos.push(tex.aviso); out.segundos = (Date.now() - t0) / 1000; return out; }
+    onProgress(0.96);
+    const positions = Float32Array.from(rel.positions); const faces = Uint32Array.from(rel.faces); const n = positions.length / 3;
+    const N = vertexNormals(positions, faces); const uvs = Float32Array.from(tex.uvs);
+    const ao = ambientOcclusion(positions, N, faces);
+    // Rugosidad y precisión: las del punto más cercano de la captura; lo rellenado cuenta como estimado (0).
+    const tree = triangleTree(Float64Array.from(r.positions), r.faces); const rough = new Float32Array(n); const conf = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const q = tree.nearest(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]); const [a, b, c] = [r.faces[q.i * 3], r.faces[q.i * 3 + 1], r.faces[q.i * 3 + 2]];
+      rough[i] = q.u * r.roughness[a] + q.v * r.roughness[b] + q.w * r.roughness[c];
+      conf[i] = rel.similitud[i] >= 0.7 ? q.u * r.confidence[a] + q.v * r.confidence[b] + q.w * r.confidence[c] : 0;
+    }
+    Object.assign(out, {
+      positions, normals: Float32Array.from(N), tangents: vertexTangents(positions, N, uvs, faces), uvs, faces, ao, roughness: rough, confidence: conf,
+      colors: tex.colors, texture: { data: tex.textura.data, size: tex.textura.size, skin: r.texture.skin }, mapa: tex.mapa,
+      detail: tex.extras[0], orm: ormTexture(uvs, faces, ao, rough), textura: tex.metricas,
+    });
+    out.avisos.push(...tex.avisos);
+    out.segundos = (Date.now() - t0) / 1000;
+    return out;
+  } catch (e) {
+    return { estado: 'error', error: { code: e.code || 'COMPLETION', message: String(e.message || e) }, avisos: [], segundos: (Date.now() - t0) / 1000 };
+  }
+}
+
+/** Búferes que se pueden transferir del Worker a la página sin copiarlos. */
+function transferables(r) {
+  const list = [r.texture.data.buffer, r.texture.detail.data.buffer, r.orm.data.buffer];
+  const c = r.completion;
+  if (c && c.texture) list.push(c.texture.data.buffer, c.mapa.data.buffer, c.detail.data.buffer, c.orm.data.buffer);
+  return list;
+}
+
 /* =================================================================== archivos */
 
 /**
  * GLB (glTF 2.0 binario) con malla, normales, UV y textura; si se dan, relieve fino (normalTexture)
  * y textura ORM (sombras de contacto y rugosidad). Unidades: metros.
+ * Con colors (RGB 0–1 por vértice) y sin image se crea un GLB de color por vértice (COLOR_0), sin UV
+ * ni texturas: en glTF, COLOR_0 multiplica la textura, así que no se ponen los dos a la vez.
  */
-export function buildGlb({ positions, normals, uvs, faces, image, mime, tangents = null, relief = null, reliefMime = 'image/png', ormImage = null, ormMime = 'image/png' }) {
+export function buildGlb({ positions, normals, uvs = null, faces, image = null, mime, tangents = null, relief = null, reliefMime = 'image/png', ormImage = null, ormMime = 'image/png', colors = null, name = 'face' }) {
   const n = positions.length / 3;
   const pos = Float32Array.from(positions, (v) => v * 0.01);
   const idx = n < 65535 ? Uint16Array.from(faces) : Uint32Array.from(faces);
   const min = [Infinity, Infinity, Infinity]; const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < pos.length; i++) { const c = i % 3; if (pos[i] < min[c]) min[c] = pos[i]; if (pos[i] > max[c]) max[c] = pos[i]; }
-  const bump = !!(relief && tangents);
-  const imgs = [{ name: 'face_texture', bytes: image, mime }, ...(bump ? [{ name: 'face_relief', bytes: relief, mime: reliefMime }] : []), ...(ormImage ? [{ name: 'face_orm', bytes: ormImage, mime: ormMime }] : [])];
-  const first = bump ? 5 : 4; // vista del búfer de la primera imagen
-  const parts = [pos, normals, uvs, idx, ...(bump ? [tangents] : []), ...imgs.map((m) => m.bytes)];
+  const textured = !!image; const vcol = !textured && !!colors;
+  const bump = textured && !!(relief && tangents);
+  const imgs = textured ? [{ name: 'face_texture', bytes: image, mime }, ...(bump ? [{ name: 'face_relief', bytes: relief, mime: reliefMime }] : []), ...(ormImage ? [{ name: 'face_orm', bytes: ormImage, mime: ormMime }] : [])] : [];
+  // Atributos en orden: POSITION, NORMAL, [TEXCOORD_0 | COLOR_0], índices, [TANGENT], imágenes.
+  const third = textured ? Float32Array.from(uvs) : vcol ? Float32Array.from(colors) : null;
+  const attrs = [pos, normals, ...(third ? [third] : [])];
+  const iIdx = attrs.length; const iTan = bump ? iIdx + 1 : -1; const first = iIdx + 1 + (bump ? 1 : 0); // vista del búfer de la primera imagen
+  const parts = [...attrs, idx, ...(bump ? [tangents] : []), ...imgs.map((m) => m.bytes)];
   const views = []; let off = 0;
   parts.forEach((p, i) => {
-    views.push({ buffer: 0, byteOffset: off, byteLength: p.byteLength, ...(i < 3 || (bump && i === 4) ? { target: 34962 } : i === 3 ? { target: 34963 } : {}) });
+    views.push({ buffer: 0, byteOffset: off, byteLength: p.byteLength, ...(i < iIdx || i === iTan ? { target: 34962 } : i === iIdx ? { target: 34963 } : {}) });
     off += Math.ceil(p.byteLength / 4) * 4;
   });
   const ormIndex = imgs.findIndex((m) => m.name === 'face_orm');
-  const pbr = { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: ormImage ? 1 : bump ? 0.6 : 0.85, ...(ormImage ? { metallicRoughnessTexture: { index: ormIndex } } : {}) };
+  const pbr = textured
+    ? { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: ormImage ? 1 : bump ? 0.6 : 0.85, ...(ormImage ? { metallicRoughnessTexture: { index: ormIndex } } : {}) }
+    : { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 0.8 };
+  const attributes = { POSITION: 0, NORMAL: 1, ...(textured ? { TEXCOORD_0: 2 } : vcol ? { COLOR_0: 2 } : {}), ...(bump ? { TANGENT: iTan } : {}) };
   const json = {
     asset: { version: '2.0', generator: 'FaceOverlay Rostro 3D' },
-    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: 'face' }],
-    meshes: [{ name: 'face_mesh', primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2, ...(bump ? { TANGENT: 4 } : {}) }, indices: 3, material: 0, mode: 4 }] }],
-    materials: [{ name: 'face_skin', doubleSided: true, pbrMetallicRoughness: pbr, ...(bump ? { normalTexture: { index: 1, scale: 1 } } : {}), ...(ormImage ? { occlusionTexture: { index: ormIndex, strength: 1 } } : {}) }],
-    textures: imgs.map((_, k) => ({ source: k, sampler: 0 })),
-    samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }],
-    images: imgs.map((m, k) => ({ name: m.name, bufferView: first + k, mimeType: m.mime })),
+    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name }],
+    meshes: [{ name: `${name}_mesh`, primitives: [{ attributes, indices: iIdx, material: 0, mode: 4 }] }],
+    materials: [{ name: 'face_skin', doubleSided: true, pbrMetallicRoughness: pbr, ...(bump ? { normalTexture: { index: 1, scale: 1 } } : {}), ...(ormImage && textured ? { occlusionTexture: { index: ormIndex, strength: 1 } } : {}) }],
+    ...(textured ? {
+      textures: imgs.map((_, k) => ({ source: k, sampler: 0 })),
+      samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }],
+      images: imgs.map((m, k) => ({ name: m.name, bufferView: first + k, mimeType: m.mime })),
+    } : {}),
     accessors: [
       { bufferView: 0, componentType: 5126, count: n, type: 'VEC3', min, max },
       { bufferView: 1, componentType: 5126, count: n, type: 'VEC3' },
-      { bufferView: 2, componentType: 5126, count: n, type: 'VEC2' },
-      { bufferView: 3, componentType: idx.BYTES_PER_ELEMENT === 2 ? 5123 : 5125, count: idx.length, type: 'SCALAR' },
-      ...(bump ? [{ bufferView: 4, componentType: 5126, count: n, type: 'VEC4' }] : []),
+      ...(third ? [{ bufferView: 2, componentType: 5126, count: n, type: textured ? 'VEC2' : 'VEC3' }] : []),
+      { bufferView: iIdx, componentType: idx.BYTES_PER_ELEMENT === 2 ? 5123 : 5125, count: idx.length, type: 'SCALAR' },
+      ...(bump ? [{ bufferView: iTan, componentType: 5126, count: n, type: 'VEC4' }] : []),
     ],
     bufferViews: views, buffers: [{ byteLength: off }],
   };
@@ -1925,10 +2011,15 @@ export function validateGlb(bytes) {
     return new T(bytes.slice(base + v.byteOffset, base + v.byteOffset + v.byteLength).buffer);
   };
   const prim = g.meshes[0].primitives[0];
-  const P = read(prim.attributes.POSITION); const N = read(prim.attributes.NORMAL); const U = read(prim.attributes.TEXCOORD_0); const I = read(prim.indices);
+  const P = read(prim.attributes.POSITION); const N = read(prim.attributes.NORMAL); const I = read(prim.indices);
   const n = P.length / 3;
-  if (N.length !== P.length || U.length !== n * 2) fail('atributos de distinto tamaño');
-  for (const A of [P, N, U]) for (const x of A) if (!Number.isFinite(x)) fail('hay valores no numéricos');
+  const hasUv = prim.attributes.TEXCOORD_0 !== undefined; const U = hasUv ? read(prim.attributes.TEXCOORD_0) : new Float32Array(0);
+  const C = prim.attributes.COLOR_0 !== undefined ? read(prim.attributes.COLOR_0) : null;
+  if (!hasUv && !C) fail('no tiene UV ni color por vértice');
+  if (N.length !== P.length || (hasUv && U.length !== n * 2)) fail('atributos de distinto tamaño');
+  if (C && C.length !== n * 3 && C.length !== n * 4) fail('colores por vértice de distinto tamaño');
+  for (const A of [P, N, U, ...(C ? [C] : [])]) for (const x of A) if (!Number.isFinite(x)) fail('hay valores no numéricos');
+  if (C) for (const x of C) if (x < -1e-4 || x > 1.0001) fail('color por vértice fuera de 0–1');
   for (const i of I) if (i >= n) fail('índice fuera de rango');
   for (const u of U) if (u < -1e-4 || u > 1.0001) fail('coordenada UV fuera de 0–1');
   for (let i = 0; i < N.length; i += 3) if (Math.abs(Math.hypot(N[i], N[i + 1], N[i + 2]) - 1) > 1e-2) fail('normal sin normalizar');
@@ -1937,15 +2028,17 @@ export function validateGlb(bytes) {
     if (T.length !== n * 4) fail('tangentes de distinto tamaño');
     for (let i = 0; i < T.length; i += 4) if (!(Math.abs(Math.hypot(T[i], T[i + 1], T[i + 2]) - 1) < 1e-2) || Math.abs(T[i + 3]) !== 1) fail('tangente incorrecta');
   }
-  const iv = g.bufferViews[g.images[0].bufferView];
-  const img = bytes.slice(base + iv.byteOffset, base + iv.byteOffset + iv.byteLength);
-  const named = (name) => g.images.findIndex((m) => m.name === name);
+  const images = g.images || [];
+  if (hasUv && !images.length) fail('tiene UV pero no textura');
+  const iv = images.length ? g.bufferViews[images[0].bufferView] : null;
+  const img = iv ? bytes.slice(base + iv.byteOffset, base + iv.byteOffset + iv.byteLength) : null;
+  const named = (name) => images.findIndex((m) => m.name === name);
   const mat = g.materials[0];
   if (named('face_orm') >= 0) {
     const k = named('face_orm');
     if (!mat.occlusionTexture || g.textures[mat.occlusionTexture.index].source !== k || g.textures[mat.pbrMetallicRoughness.metallicRoughnessTexture.index].source !== k) fail('la textura de sombras y brillo no está enlazada');
   }
-  return { vertices: n, triangles: I.length / 3, image: img, mime: g.images[0].mimeType, positions: P, relief: named('face_relief') >= 0, orm: named('face_orm') >= 0 };
+  return { vertices: n, triangles: I.length / 3, image: img, mime: images.length ? images[0].mimeType : null, positions: P, relief: named('face_relief') >= 0, orm: named('face_orm') >= 0, colors: !!C };
 }
 
 const CRC = (() => {
@@ -1986,7 +2079,8 @@ if (typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlob
   globalThis.onmessage = (ev) => {
     try {
       const r = reconstruct(ev.data, (stage, p) => globalThis.postMessage({ type: 'progress', stage, p }));
-      globalThis.postMessage({ type: 'done', result: r }, [r.texture.data.buffer, r.texture.detail.data.buffer, r.orm.data.buffer]);
+      if (ev.data.completar) r.completion = completeFace(r, ev.data.canonical, (p) => globalThis.postMessage({ type: 'progress', stage: 'complete', p }));
+      globalThis.postMessage({ type: 'done', result: r }, transferables(r));
     } catch (e) {
       globalThis.postMessage({ type: 'error', error: { code: e.code || 'ENGINE', message: String(e.message || e) } });
     }

@@ -74,6 +74,10 @@
         <label class="check"><input type="checkbox" id="c-own" required><span>En todos los videos aparece la misma persona, y el rostro es <strong>mío</strong> o la persona me dio su <strong>consentimiento explícito</strong> para crear un modelo 3D de su cara.</span></label>
         <label class="check"><input type="checkbox" id="c-use" required><span>No lo usaré para suplantar a nadie, engañar, acosar ni superar un reconocimiento facial.</span></label>
       </fieldset>
+      <fieldset class="consent run-options">
+        <legend class="visually-hidden">Opciones</legend>
+        <label class="check"><input type="checkbox" id="c-complete" checked><span><strong>Completar relieve y textura del rostro.</strong> Rellena las zonas que no se vieron bien con un molde que se ajusta a tu cara, y hace una textura nueva sin manchas. Tarda un poco más (en un teléfono, uno o dos minutos).</span></label>
+      </fieldset>
       <div id="run-idle" class="actions"><button id="start" class="btn btn-primary" type="button" disabled>Reconstruir en 3D</button></div>
       <div id="run-active" class="process-running" hidden>
         <label for="progress" class="progress-label">Progreso: <span id="progress-pct">0 %</span></label>
@@ -98,6 +102,11 @@
         <canvas id="viewer" class="viewer3d" tabindex="0" role="img" aria-label="Modelo 3D del rostro. Arrastra o usa las flechas para girarlo."></canvas>
         <figcaption>Arrastra para girar · pellizca o usa la rueda para acercar</figcaption>
       </figure>
+      <fieldset id="mesh-choice" class="segmented" hidden>
+        <legend class="visually-hidden">Qué modelo ver</legend>
+        <label><input type="radio" name="mesh-choice" value="completed" checked><span>Rostro completado</span></label>
+        <label><input type="radio" name="mesh-choice" value="original"><span>Captura original</span></label>
+      </fieldset>
       <div class="actions viewer-actions">
         <button id="view-front" class="btn btn-small" type="button">Ver de frente</button>
         <button id="view-relief" class="btn btn-small" type="button" aria-pressed="false">Ver solo el relieve</button>
@@ -132,6 +141,17 @@
         <a id="dl-uv" class="btn btn-small" href="#" download="face_uv.png">face_uv.png</a>
         <a id="dl-json" class="btn btn-small" href="#" download="reconstruction.json">reconstruction.json</a>
       </div>
+      <div id="completion-files" hidden>
+        <p class="hint files-hint">Rostro completado:</p>
+        <div class="file-links">
+          <a id="dl-c-glb" class="btn btn-small" href="#" download="rostro_texturizado.glb">rostro_texturizado.glb</a>
+          <a id="dl-c-vcol" class="btn btn-small" href="#" download="rostro_color_vertice.glb">rostro_color_vertice.glb</a>
+          <a id="dl-c-tex" class="btn btn-small" href="#" download="rostro_textura.png">rostro_textura.png</a>
+          <a id="dl-c-map" class="btn btn-small" href="#" download="rostro_mapa_metodos.png">rostro_mapa_metodos.png</a>
+          <a id="dl-c-mold" class="btn btn-small" href="#" download="rostro_molde_ajustado.glb">rostro_molde_ajustado.glb</a>
+          <a id="dl-c-json" class="btn btn-small" href="#" download="rostro_informe.json">rostro_informe.json</a>
+        </div>
+      </div>
       <div class="actions"><button id="restart" class="btn" type="button">Empezar con otros videos</button></div>
     </section>
 
@@ -143,6 +163,7 @@
         <li>No comprueba la identidad: si mezclas videos de personas distintas, saldrá una cara que no es de ninguna.</li>
         <li>No incluye pelo, cuello ni la parte de atrás de la cabeza.</li>
         <li>Si la cabeza casi no gira, la profundidad se estima a partir de una cara promedio y el resultado se marca como <em>parcial</em>. Lo que se ve de un solo lado se completa con el reflejo del otro: ninguna cara es simétrica del todo. «Ver precisión» muestra qué zonas se midieron y cuáles no.</li>
+        <li>«Completar relieve y textura» ajusta un molde de cara (la cara promedio del detector) a tu captura. Donde el molde se parece a lo medido (similitud de 70 % o más) manda lo medido; los huecos y las zonas dudosas se rellenan con el molde, que es una forma <strong>genérica</strong>, no la tuya. El color de esas zonas se inventa a partir de la piel de alrededor. Si menos del 70 % de la cara queda bien anclada, no se usa y verás la captura original. El mapa de métodos (rojo: color medido, verde: rellenado, azul: piel copiada) muestra qué es qué.</li>
         <li>Todo se calcula en tu dispositivo. Los archivos solo existen en la memoria de esta pestaña hasta que los descargas.</li>
       </ul>
     </details>

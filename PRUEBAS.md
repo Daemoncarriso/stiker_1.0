@@ -57,7 +57,7 @@ Antes de empezar:
 |---|---|---|---|
 | R1 | **Pruebas automáticas** | Abrir `pruebas-3d.html` → Ejecutar pruebas. | «Las 11 pruebas pasan.» |
 | R2 | **Video de 1 min girando la cabeza** | `rostro3d.html` → elegir el video → 2 confirmaciones → Reconstruir. | Modelo reconocible con ojos, nariz, boca y contorno en su sitio. Textura sin fondo ni ropa. `status: success`. |
-| R3 | **Archivos** | Descargar `salida_3d.zip` y elegirlo en `pruebas-3d.html`. | «Las 5 pruebas pasan.» |
+| R3 | **Archivos** | Descargar `salida_3d.zip` y elegirlo en `pruebas-3d.html`. | «Las 6 pruebas pasan.» La última revisa los archivos `rostro_*` (o dice «no se pidió el completado»). |
 | R4 | **Abrir en Blender** u otro visor GLB | Importar `face_mesh.glb`. | Se ve la cara con su textura, derecha y mirando al frente. |
 | R5 | **Cabeza casi quieta** | Video mirando siempre al frente. | `partial`, con el aviso de cuántos grados gira la cabeza. |
 | R6 | **Sin rostro / borroso / muy corto** | Un video de cada tipo. | Sin rostro: `failed`, con el motivo y el informe descargable. Borroso: `partial`, con aviso. Menos de 3 s: no se acepta. |
@@ -70,6 +70,11 @@ Antes de empezar:
 | R14 | **Ver precisión** | Tras reconstruir con un video que muestra solo un lado, pulsar «Ver precisión». | El lado que no se ve sale rojo o amarillo, la leyenda da los porcentajes y nombra la zona menos medida. «Ver solo el relieve» y «Ver precisión» se apagan entre sí. |
 | R15 | **Luz de piel** | Tras reconstruir, girar el modelo con el dedo. Abrir `face_mesh.glb` en otro visor (por ejemplo Blender). | Las cuencas de los ojos, las fosas nasales y la línea de los labios quedan más oscuras; la nariz y la frente tienen un brillo suave que se mueve al girar. El otro visor muestra las mismas sombras. |
 | R13 | **Personas distintas** | Un video de cada persona. | Suele avisar de que las formas se diferencian. No es una comprobación de identidad. |
+| R16 | **Pruebas del completado** | Abrir `pruebas-completado.html` → Ejecutar pruebas en las dos secciones. | «Las 8 pruebas pasan.» y «Las 6 pruebas pasan.» |
+| R17 | **Completar relieve y textura** | Con la casilla activada (por defecto), reconstruir con un video. | En «Rostro completado» aparece «Sí · … % anclado». El selector «Rostro completado / Captura original» cambia el modelo sin mover la cámara ni la luz, también con «Ver solo el relieve» puesto. El ZIP trae los 6 archivos `rostro_*`. |
+| R18 | **Completado: nariz y textura** | Tras R17, girar el modelo de perfil con «Ver solo el relieve» y comparar con la captura original. Abrir `rostro_mapa_metodos.png`. | La nariz del completado tiene la misma longitud que la original. La textura no tiene rombos ni manchas repetidas en las zonas azules del mapa. |
+| R19 | **Completado desactivado** | Desmarcar la casilla y reconstruir. | El resultado es igual que en la versión 1.8.0: no hay selector ni archivos `rostro_*`. |
+| R20 | **Completado en el teléfono** | R17 en un teléfono. | Termina sin error de memoria. Anotar el tiempo (en un PC tarda alrededor de 1 minuto más que sin completar). |
 
 ### Recorte y stickers
 
@@ -129,3 +134,5 @@ Repite al menos las pruebas 1, 2, 4, 5, 7, 8, 15 y P1 en cada uno:
 | | Rostro 3D con videos de una persona real, en un teléfono | R2, R4, R9, R14, R15 | **Pendiente** | Tampoco se ha abierto el GLB en Blender; solo se comprobó su estructura. |
 | 2026-12-13 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | S1, S2, S3, S4, S5, S8 (modelo guardado y copiado al actualizar), S9, 4 | Correcto | Versión 1.8.0 (Recorte y stickers). Con 9 bustos **sintéticos** de forma conocida: coincidencia 0,92 → 0,94 y error medio del borde 19 → 5,4 px tras quitar manchas y afinar. Una foto de 1200 px: 0,9 s; cambiar de parte, menos de 1 s. WebP de 21–29 KB con calidad 92 %. La app principal y Rostro 3D siguen arrancando su detector en el Web Worker. |
 | | Recorte con fotos reales, en Chrome Android y Safari iOS, y el sticker en WhatsApp | S2, S6, S7 | **Pendiente** | |
+| 2026-12-13 | Chromium 156 de escritorio (Windows 11) y vista móvil 375×812 | R1, R3, R16, R17, R18, R19 | Correcto | Versión 1.9.0 (completar relieve y textura). Herramientas 8/8 y casos sintéticos 6/6 (caso normal: anclaje 92 %, distancia en zonas ancladas 0,01 mm, color 1,37/255, costuras 1,48, parche 0,94/255; huecos de ojos y boca 1,12 mm; zona dañada 0,95 mm; relieve 34 s y textura a 2048 px 13 s). Con el video sintético de 1 min: completado en 65 s (relieve 56 s, textura 9 s), 98 % anclado, nariz igual de larga que la captura, parche 4,0/255; sin el completado, 30 s y el mismo resultado que la 1.8.0. Igual que los scripts de Python de referencia dentro del 1,5 % (anclaje, similitud, RMS, % de texeles por método) y Telea a 1,1/255 de `cv2.inpaint`. |
+| | Completado en un teléfono y abierto en Blender | R17, R18, R20 | **Pendiente** | En un teléfono puede tardar 2 o 3 veces más. |
