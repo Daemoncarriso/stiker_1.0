@@ -9,7 +9,8 @@ import {
 } from './completado-malla.js';
 import { completarRelieve, refineLongEdges } from './completado-relieve.js';
 import { texturizarRostro } from './completado-texturizado.js';
-import { rostroSintetico, refHeight, worldToPose, MASK, HOLES, DAMAGE, patternColor } from './completado-sintetico.js';
+import { rostroSintetico, refHeight, worldToPose, poseToWorld, MASK, HOLES, DAMAGE, MEJILLA, patternColor } from './completado-sintetico.js';
+import { fitSymmetryPlane } from './completado-simetria.js';
 
 const $ = (id) => document.getElementById(id);
 const assert = (ok, why) => { if (!ok) throw new Error(why); };
@@ -102,6 +103,17 @@ const TOOLS = [
     assert(Math.abs(T.s - s) < 1e-9 && Math.abs(T.R[0] - c) < 1e-9 && Math.abs(T.t[2] - 0.5) < 1e-9, JSON.stringify(T));
     return `escala ${T.s.toFixed(6)}`;
   }],
+  ['Plano de simetría: lo encuentra y rechaza una cara muy asimétrica', () => {
+    // En anchos de cara (13,6 cm), girado 8° y desplazado 0,02 para que no parta de la respuesta.
+    const cap = rostroSintetico('normal'); const n = cap.n; const W = 2 * MASK.rx;
+    const a = (8 * Math.PI) / 180; const toLocal = (X, bump) => { const V = new Float64Array(n * 3); for (let i = 0; i < n; i++) { const x = X[i * 3]; const y = X[i * 3 + 1]; const z = X[i * 3 + 2] + (bump && x > 0 ? 1.2 * Math.sin(1.5 * x) * Math.sin(1.5 * y) : 0); V[i * 3] = (Math.cos(a) * x + Math.sin(a) * z) / W + 0.02; V[i * 3 + 1] = y / W; V[i * 3 + 2] = (-Math.sin(a) * x + Math.cos(a) * z) / W; } return V; };
+    const p = fitSymmetryPlane(toLocal(cap.positionsCm, false), cap.faces);
+    const ang = (Math.acos(Math.min(1, Math.abs(p.n[0] * Math.cos(a) + p.n[2] * -Math.sin(a)))) * 180) / Math.PI; const off = Math.abs(p.d - 0.02 * Math.abs(p.n[0] * Math.cos(a) + p.n[2] * -Math.sin(a)));
+    assert(p.usable && ang < 1 && off < 0.003, `plano ${fix(ang)}°, desfase ${fix(off, 4)}, ${p.motivo || ''}`);
+    const q = fitSymmetryPlane(toLocal(cap.positionsCm, true), cap.faces);
+    assert(!q.usable, `aceptó una cara con ondas de ±12 mm en una mitad (asimetría ${fix(100 * q.asimetria)} %)`);
+    return `plano a ${fix(ang)}° y ${fix(off * W * 10)} mm, asimetría ${fix(100 * p.asimetria, 2)} %; con el bulto: ${q.motivo}`;
+  }],
   ['Partir aristas largas mantiene el disco y la orientación', () => {
     const R = rng(5); const n = 400; const px = new Float64Array(n); const py = new Float64Array(n);
     // Puntos más densos a la izquierda: a la derecha quedan aristas largas.
@@ -139,14 +151,14 @@ const TOOLS = [
 /* =================================================================== 2. casos sintéticos */
 
 /** Superficie de referencia densa (cm, marco de la cara) para medir errores de forma. */
-let REF = null;
-function referenceTree() {
-  if (REF) return REF;
+const REF = {};
+function referenceTree(asimetrica = false) {
+  if (REF[asimetrica]) return REF[asimetrica];
   const h = 0.06; const xs = Math.ceil((2 * (MASK.rx + 1.5)) / h); const ys = Math.ceil((2 * (MASK.ry + 1.5)) / h);
   const X = new Float64Array((xs + 1) * (ys + 1) * 3); const F = [];
-  for (let j = 0; j <= ys; j++) for (let i = 0; i <= xs; i++) { const x = -MASK.rx - 1.5 + i * h; const y = MASK.cy - MASK.ry - 1.5 + j * h; const o = (j * (xs + 1) + i) * 3; X[o] = x; X[o + 1] = y; X[o + 2] = refHeight(x, y); }
+  for (let j = 0; j <= ys; j++) for (let i = 0; i <= xs; i++) { const x = -MASK.rx - 1.5 + i * h; const y = MASK.cy - MASK.ry - 1.5 + j * h; const o = (j * (xs + 1) + i) * 3; X[o] = x; X[o + 1] = y; X[o + 2] = refHeight(x, y, asimetrica); }
   for (let j = 0; j < ys; j++) for (let i = 0; i < xs; i++) { const a = j * (xs + 1) + i; F.push(a, a + 1, a + xs + 2, a, a + xs + 2, a + xs + 1); }
-  REF = triangleTree(X, Uint32Array.from(F)); return REF;
+  REF[asimetrica] = triangleTree(X, Uint32Array.from(F)); return REF[asimetrica];
 }
 
 const stats = (v) => { const s = Float64Array.from(v).sort(); const n = s.length; if (!n) return { n: 0 }; let m = 0; for (const x of s) m += x; return { n, media: m / n, p95: s[Math.floor(0.95 * (n - 1))], max: s[n - 1] }; };
@@ -154,7 +166,7 @@ const inEll = (x, y, e) => ((x - e.cx) / e.rx) ** 2 + ((y - e.cy) / e.ry) ** 2 <
 
 /** Errores de forma (mm) del rostro frente a la referencia y a la captura. */
 function shapeErrors(res, cap, region) {
-  const ref = referenceTree(); const Pc = worldToPose(res.positions); const n = Pc.length / 3;
+  const ref = referenceTree(!!cap.asimetrica); const Pc = worldToPose(res.positions); const n = Pc.length / 3;
   const capTree = triangleTree(Float64Array.from(cap.positions), cap.faces);
   const anc = []; const reg = [];
   for (let i = 0; i < n; i++) {
@@ -198,16 +210,18 @@ function bary3(X, a, b, c, P) {
  */
 function seamRatio(tex) {
   const R = tex.textura.size; const D = tex.textura.data; const M = tex.mapa.data; const isla = tex.isla;
-  const label = (i) => (M[i * 4] > 127 ? 0 : M[i * 4 + 1] >= M[i * 4 + 2] ? 1 : 2);
+  // 0 real (rojo), 1 inpainting (verde), 2 triplanar (azul), 3 espejo (amarillo).
+  const label = (i) => (M[i * 4] > 127 ? (M[i * 4 + 1] > 127 ? 3 : 0) : M[i * 4 + 1] >= M[i * 4 + 2] ? 1 : 2);
   const lum = (i) => 0.299 * D[i * 4] + 0.587 * D[i * 4 + 1] + 0.114 * D[i * 4 + 2];
-  const acc = new Float64Array(12); // [suma, n] × (interior 0, 1, 2; frontera 01, 12, 02)
-  const slot = (a, b) => (a === b ? a : a + b + 2); // 01 → 3, 12 → 5, 02 → 4
+  const acc = new Float64Array(20); // [suma, n] × (interior 0–3; fronteras)
+  const pairs = { '0,1': 4, '1,2': 5, '0,2': 6, '0,3': 7, '1,3': 8, '2,3': 9 };
+  const slot = (a, b) => (a === b ? a : pairs[a < b ? `${a},${b}` : `${b},${a}`]);
   for (let y = 0; y < R - 1; y++) for (let x = 0; x < R - 1; x++) {
     const i = y * R + x; if (!isla[i]) continue;
     for (const j of [i + 1, i + R]) { if (!isla[j]) continue; const s = slot(label(i), label(j)); acc[s * 2] += Math.abs(lum(i) - lum(j)); acc[s * 2 + 1]++; }
   }
   const m = (s) => (acc[s * 2 + 1] ? acc[s * 2] / acc[s * 2 + 1] : NaN);
-  const tipos = { 'real|inpainting': [3, 0, 1], 'inpainting|triplanar': [5, 1, 2], 'real|triplanar': [4, 0, 2] }; const out = {}; let razon = 0;
+  const tipos = { 'real|inpainting': [4, 0, 1], 'inpainting|triplanar': [5, 1, 2], 'real|triplanar': [6, 0, 2], 'real|espejo': [7, 0, 3], 'inpainting|espejo': [8, 1, 3], 'triplanar|espejo': [9, 2, 3] }; const out = {}; let razon = 0;
   for (const [k, [b, p, q]] of Object.entries(tipos)) {
     if (acc[b * 2 + 1] < 50) continue;
     const inter = [m(p), m(q)].filter(Number.isFinite); const ref = inter.reduce((s, v) => s + v, 0) / inter.length;
@@ -229,7 +243,7 @@ function holeAreaCheck(res, tex) {
     if (tex.trianguloReal[t]) continue; const [a, b, c] = [F[t * 3], F[t * 3 + 1], F[t * 3 + 2]];
     area += 0.5 * Math.abs((tex.uvs[b * 2] - tex.uvs[a * 2]) * (tex.uvs[c * 2 + 1] - tex.uvs[a * 2 + 1]) - (tex.uvs[b * 2 + 1] - tex.uvs[a * 2 + 1]) * (tex.uvs[c * 2] - tex.uvs[a * 2])) * R * R;
   }
-  const m = tex.metricas; const pintados = ((m.pct_inpainting + m.pct_triplanar) / 100) * m.texeles_isla;
+  const m = tex.metricas; const pintados = ((m.pct_inpainting + m.pct_triplanar + (m.pct_espejo || 0) + (m.pct_color_propio || 0)) / 100) * m.texeles_isla;
   return { area_no_real: area, texeles_pintados: pintados, diferencia_rel: Math.abs(pintados - area) / Math.max(1, area) };
 }
 
@@ -242,10 +256,10 @@ function thumb(img, title) {
 }
 
 const RESULTS = {};
-function runCase(caso, { res = 1024, criterios }) {
+function runCase(caso, { res = 1024, criterios, opciones = {} }) {
   return () => {
     const cap = rostroSintetico(caso, { texSize: res }); // la textura de origen, del mismo tamaño que la nueva (como en la app)
-    const t0 = performance.now(); const rel = completarRelieve({ positions: cap.positions, faces: cap.faces });
+    const t0 = performance.now(); const rel = completarRelieve({ positions: cap.positions, faces: cap.faces, ...(cap.confianza ? { confianza: cap.confianza } : {}) }, opciones);
     const tRel = (performance.now() - t0) / 1000;
     const out = { caso, estado: rel.estado, tiempo_relieve_s: fix(tRel, 1), relieve: rel.metricas, avisos: rel.avisos };
     const chk = checkDisk(rel.positions, rel.faces, rel.positions.length / 3);
@@ -253,7 +267,7 @@ function runCase(caso, { res = 1024, criterios }) {
     let tex = null;
     if (rel.estado === 'ok') {
       const t1 = performance.now();
-      tex = texturizarRostro({ rostro: rel, captura: { positions: cap.positions, faces: cap.faces, uvs: cap.uvs, texture: cap.texture } }, { resolucion: res });
+      tex = texturizarRostro({ rostro: rel, captura: { positions: cap.positions, faces: cap.faces, uvs: cap.uvs, texture: cap.texture, ...(cap.measured ? { measured: cap.measured } : {}) } }, { resolucion: res });
       out.tiempo_textura_s = fix((performance.now() - t1) / 1000, 1);
       if (tex.omitido) out.textura = { omitido: true, aviso: tex.aviso };
       else { out.textura = tex.metricas; thumb(tex.textura, `${caso}: textura`); thumb(tex.mapa, `${caso}: métodos`); }
@@ -285,6 +299,42 @@ const C = {
   tiempoRelieve: ['tiempo relieve', ({ out }) => ({ ok: out.tiempo_relieve_s <= 60, texto: `${out.tiempo_relieve_s} s` })],
   tiempoTextura: ['tiempo textura', ({ out }) => ({ ok: out.tiempo_textura_s <= 15, texto: `${out.tiempo_textura_s} s` })],
 };
+/* ---- criterios de la simetría ---- */
+const mejilla = (x, y) => inEll(x, y, MEJILLA);
+/** Plano esperado: x = 0 del marco de la cara, en coordenadas de la captura (m). */
+function expectedPlane() {
+  const W = poseToWorld(Float64Array.from([0, 0, 0, 1, 0, 0])); const n = [W[3] - W[0], W[4] - W[1], W[5] - W[2]]; const l = Math.hypot(...n);
+  for (let k = 0; k < 3; k++) n[k] /= l; return { n, d: n[0] * W[0] + n[1] * W[1] + n[2] * W[2] };
+}
+/** Color del rostro en la región frente al patrón verdadero (sin poros), en los vértices. */
+function regionColor(res, tex, region) {
+  const Pc = worldToPose(res.positions); const R = tex.textura.size; const a = new Float32Array(4); const d = [];
+  for (let i = 0; i < Pc.length / 3; i++) {
+    if (!region(Pc[i * 3], Pc[i * 3 + 1])) continue;
+    sampleBilinear(tex.textura.data, R, R, 4, tex.uvs[i * 2] * R - 0.5, tex.uvs[i * 2 + 1] * R - 0.5, a);
+    const c = patternColor(Pc[i * 3], Pc[i * 3 + 1]); d.push((Math.abs(a[0] - c[0]) + Math.abs(a[1] - c[1]) + Math.abs(a[2] - c[2])) / 3);
+  }
+  return stats(d);
+}
+const CS = {
+  usada: ['simetría', ({ rel, out }) => { const s = rel.metricas.simetria; out.simetria = s; return { ok: s.usada && s.pct_espejo > 0.005, texto: s.usada ? `usada, asimetría ${s.asimetria_pct_ancho} % del ancho, ${fix(100 * s.pct_espejo, 1)} % de vértices espejo, ${fix(100 * s.area_espejo, 1)} % del área` : `no usada (${s.motivo})` }; }],
+  plano: ['plano', ({ rel, out }) => {
+    const p = rel.simetria.plano; const e = expectedPlane(); let c = p.n[0] * e.n[0] + p.n[1] * e.n[1] + p.n[2] * e.n[2]; const sg = Math.sign(c) || 1; c = Math.abs(c);
+    const ang = (Math.acos(Math.min(1, c)) * 180) / Math.PI;
+    // Distancia entre los dos planos en el centro de la cara (el origen del marco).
+    const W = poseToWorld(Float64Array.from([0, -1, 0])); const dist = Math.abs(sg * (p.n[0] * W[0] + p.n[1] * W[1] + p.n[2] * W[2] - p.d)) * 1000;
+    out.plano = { angulo_grados: ang, distancia_mm: dist }; return { ok: ang <= 2 && dist <= 1, texto: `${fix(ang)}°, ${fix(dist)} mm` };
+  }],
+  region: (nombre, limite) => [nombre, (ctx) => { ctx.region = mejilla; ctx.err = shapeErrors(ctx.rel, ctx.cap, mejilla); const r = ctx.err.region; ctx.out[`error_${nombre}_mm`] = r; return { ok: r.n > 0 && r.media <= limite, texto: `media ${fix(r.media)} mm, p95 ${fix(r.p95)} mm (n ${r.n})` }; }],
+  // El mismo caso sin la simetría (solo el molde): el reflejo debe quedar más cerca de la forma verdadera.
+  contraMolde: ['frente al molde', (ctx) => {
+    const sin = completarRelieve({ positions: ctx.cap.positions, faces: ctx.cap.faces, ...(ctx.cap.confianza ? { confianza: ctx.cap.confianza } : {}) }, { simetria: false });
+    const r0 = shapeErrors(sin, ctx.cap, mejilla).region; const r1 = ctx.err.region; ctx.out.error_solo_molde_mm = r0;
+    return { ok: r1.media < r0.media, texto: `espejo ${fix(r1.media)} mm, solo molde ${fix(r0.media)} mm` };
+  }],
+  color: (limite) => ['color mejilla', ({ rel, tex, out }) => { const s = regionColor(rel, tex, mejilla); out.color_mejilla_255 = s; return { ok: s.media <= limite, texto: `${fix(s.media)}/255 (p95 ${fix(s.p95)}) frente al patrón verdadero` }; }],
+  texEspejo: ['textura espejo', ({ tex }) => ({ ok: tex.metricas.pct_espejo > 0.5, texto: `${fix(tex.metricas.pct_espejo, 1)} % de la isla` })],
+};
 const holes = (x, y) => HOLES.some((e) => inEll(x, y, e));
 const damage = (x, y) => Math.hypot(x - DAMAGE.cx, y - DAMAGE.cy) < DAMAGE.r;
 void patternColor;
@@ -296,8 +346,11 @@ const CASES = [
   ['Caso 4: zona dañada (ruido y picos)', runCase('danada', { criterios: [C.estado('ok'), C.disco, C.anclaje, C.contorno, C.distancia, C.region('zona dañada', damage), C.color, C.costuras] })],
   ['Caso 5: sin UV ni textura', runCase('sinTextura', { criterios: [C.estado('ok'), C.disco, C.anclaje, C.contorno, C.distancia, C.omitido] })],
   ['Caso 6: muy degradada', runCase('degradada', { criterios: [C.estado('calidad_insuficiente')] })],
+  ['Caso 7: falta una mejilla (simetría)', runCase('mejilla', { criterios: [C.estado('ok'), C.disco, C.anclaje, C.distancia, CS.usada, CS.plano, CS.region('mejilla', 0.5), CS.contraMolde, CS.color(6), CS.texEspejo, C.costuras, C.parche] })],
+  ['Caso 8: falta una mejilla, cara asimétrica 2 mm', runCase('mejillaAsimetrica', { criterios: [C.estado('ok'), C.disco, C.anclaje, C.distancia, CS.usada, CS.plano, CS.region('mejilla', 1.5), CS.contraMolde, CS.color(6), C.costuras] })],
+  ['Caso 9: mejilla estimada (confianza baja, color tapado)', runCase('mejillaDudosa', { criterios: [C.estado('ok'), C.disco, C.anclaje, CS.usada, CS.region('mejilla', 1.0), CS.contraMolde, CS.color(6), CS.texEspejo, C.costuras] })],
 ];
 
 $('run-tools').addEventListener('click', () => runTests('tools', TOOLS));
 $('run-cases').addEventListener('click', async () => { $('cases-images').replaceChildren(); await runTests('cases', CASES); });
-window.__pruebasCompletado = { TOOLS, CASES, RESULTS, runTests };
+window.__pruebasCompletado = { TOOLS, CASES, RESULTS, runTests, seamRatio };

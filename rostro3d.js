@@ -499,8 +499,9 @@ async function completionFiles(c) {
       anchored_ratio: round(rel.pct_anclados, 3), anchored_ratio_inside_contour: round(rel.pct_anclados_contorno, 3),
       capture_control_ratio: round(rel.control.fraccion, 3), filled_area_ratio: round(rel.area_rellenada, 3),
       vertices: rel.resultado.vertices, triangles: rel.resultado.triangulos,
+      symmetry: rel.simetria ? { used: rel.simetria.usada, reason: rel.simetria.motivo, asymmetry_pct_of_width: rel.simetria.asimetria_pct_ancho, mirrored_vertex_ratio: round(rel.simetria.pct_espejo, 3), mirrored_area_ratio: round(rel.simetria.area_espejo, 3) } : null,
     } : {}),
-    ...(t ? { texture_methods_pct: { transfer: t.pct_transferencia, inpainting: t.pct_inpainting, triplanar: t.pct_triplanar }, texture_size: t.resolucion } : {}),
+    ...(t ? { texture_methods_pct: { transfer: t.pct_transferencia, mirror: t.pct_espejo || 0, inpainting: t.pct_inpainting, triplanar: t.pct_triplanar }, texture_size: t.resolucion } : {}),
   };
   const informe = {
     module: 'face-completion', version: 1, estado: c.estado, error: c.error || null, avisos: c.avisos || [],
@@ -702,7 +703,11 @@ async function start() {
 /* =================================================================== resultado */
 
 function completionLine(c) {
-  if (c.status === 'ok') return `Sí · ${nf(c.anchored_ratio * 100, 0)} % anclado a lo medido · ${nf(c.filled_area_ratio * 100, 0)} % del área rellenado · textura: ${nf(c.texture_methods_pct.transfer, 0)} % medida, ${nf(c.texture_methods_pct.inpainting, 0)} % rellenada, ${nf(c.texture_methods_pct.triplanar, 0)} % piel copiada`;
+  if (c.status === 'ok') {
+    const sym = c.symmetry && c.symmetry.used && c.symmetry.mirrored_area_ratio > 0.0005 ? ` (${nf(c.symmetry.mirrored_area_ratio * 100, 0)} % con la otra mitad de tu cara)` : '';
+    const mir = c.texture_methods_pct.mirror >= 0.5 ? `, ${nf(c.texture_methods_pct.mirror, 0)} % de la otra mitad` : '';
+    return `Sí · ${nf(c.anchored_ratio * 100, 0)} % anclado a lo medido · ${nf(c.filled_area_ratio * 100, 0)} % del área rellenado${sym} · textura: ${nf(c.texture_methods_pct.transfer, 0)} % medida${mir}, ${nf(c.texture_methods_pct.inpainting, 0)} % rellenada, ${nf(c.texture_methods_pct.triplanar, 0)} % piel copiada`;
+  }
   if (c.status === 'calidad_insuficiente') return `No: calidad insuficiente (${nf((c.capture_control_ratio || 0) * 100, 0)} % anclado; hace falta el 70 %)`;
   return c.status === 'sin_textura' ? 'Solo el relieve (sin textura): se muestra la captura original' : 'No: falló el cálculo';
 }

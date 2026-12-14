@@ -537,6 +537,59 @@ selector **Rostro completado / Captura original** cambia de modelo sin mover la 
 4. Lejos del borde, el detalle de piel sale de un parche medido repetido en espejo en 3 planos
    (triplanar) sobre el tono del color por vértice, mezclado con Telea entre 4 y 24 px (por cada 1024).
 
+**Simetría (1.10.0, `completado-simetria.js`):** donde falta lo medido y el otro lado de la cara sí
+se midió, el hueco se rellena con el reflejo de **tu propia cara** en vez de con la cara promedio.
+
+1. **Qué cuenta como medido.** En la app, la reconstrucción guarda la confianza de cada vértice (la
+   de «Ver precisión»). Los triángulos con algún vértice por debajo de 0,25 (lo que solo se estimó)
+   cuentan como hueco. Si lo medido es menos del 40 % de la cara, se usa la captura entera.
+2. **Plano de simetría.** Se toman 4 000 puntos de lo medido, se reflejan y se busca su pareja en el
+   otro lado. El plano se reajusta minimizando la distancia de cada punto reflejado al plano tangente
+   de su pareja (Gauss-Newton; con la distancia punto a punto la pareja «resbala» y el plano no se
+   mueve). Solo valen parejas con normales parecidas y lejos del borde.
+3. **¿Se puede usar?** Si la diferencia mediana entre los dos lados pasa del 1,5 % del ancho
+   (≈ 2 mm), si menos del 25 % de lo medido tiene pareja o si el plano sale girado más de 25°, no se
+   usa la simetría y se avisa. Una captura real da 0,4 % (≈ 0,6 mm).
+4. **Relieve en tres categorías.** Durante el ajuste no rígido, el vértice sin pareja medida se ajusta
+   al reflejo (con su propia similitud). En la fusión, cada vértice queda como **medido**, **espejo**
+   o **molde**.
+5. **Corrección del borde.** Ninguna cara es simétrica del todo: en el borde del hueco, el reflejo no
+   coincide con lo medido. La diferencia «medido − reflejo» de los vértices que tienen las dos se
+   reparte hacia el interior del hueco por difusión armónica y se suma al reflejo. Así no queda escalón
+   en el borde y hacia el centro manda la forma del otro lado.
+6. **Textura.** En los texeles sin dato, primero el color propio de la captura, si está a menos de
+   ~2 mm y se midió: una zona puede tener la forma estimada y el color bien visto. Si no, el color
+   medido del punto simétrico. Su tono se corrige por texel: en una franja de texeles medidos junto al
+   reflejo se mide «medido − reflejo», se promedia en celdas de ~8 px (los poros no cuentan) y se
+   reparte hacia dentro por difusión armónica. Por eso un lado más iluminado no deja mancha ni borde.
+   El origen debe estar a más de 2 aristas del borde de la captura y los 4 texeles de su lectura
+   deben estar medidos. Lo que queda, Telea y piel copiada, como antes. En
+   `rostro_mapa_metodos.png` el espejo sale en **amarillo**.
+7. **Lo que no cambia.** El 70 % del control final y el «% anclado» cuentan solo lo medido; lo
+   reflejado se informa aparte (`symmetry` en `reconstruction.json`, `simetria` en
+   `rostro_informe.json`). Se desactiva con `simetria: false`.
+
+Resultados (casos sintéticos 7–9 y video de prueba de 1 minuto):
+
+| Medida | Solo molde (1.9.0) | Con simetría (1.10.0) |
+|---|---|---|
+| Error en una mejilla que falta (media) | 1,48 mm | 0,07 mm |
+| Ídem con la otra mejilla 2 mm más alta | 1,47 mm | 0,53 mm |
+| Mejilla estimada (hundida 4 mm, confianza baja) | 1,51 mm | 0,09 mm |
+| Color de la mejilla que falta frente al verdadero (cada lado con otro tinte) | — | 3,9–5,6/255 |
+| Plano de simetría hallado | — | a 0,01° y ≤ 0,11 mm del verdadero |
+| Video de prueba: asimetría medida | — | 0,39 % del ancho (0,6 mm) |
+| Video de prueba: textura medida / otra mitad / rellenada / piel copiada | 92 / — / 3 / 6 % | 92 / 4 / 2 / 2 % |
+| Tiempo extra | — | ≈ 1,5 s en el relieve y ≈ 1 s en la textura |
+
+En el video de prueba, el 7 % de la textura que antes era piel copiada o relleno sale ahora de la otra
+mitad: sobre todo la sien izquierda, que el video no ve bien. Donde el reflejo se junta con la piel
+copiada del margen exterior queda un borde suave, como antes entre lo medido y la piel copiada.
+
+Diferencias con la propuesta: no hay una franja de exclusión en la línea media. No hace falta, porque
+el origen del reflejo debe existir, estar medido y lejos del borde, y en la línea media el reflejo cae
+sobre el propio punto.
+
 **Diferencias con los scripts de referencia** (cada una se puede quitar con una opción):
 
 | Cambio | Por qué | Opción |
@@ -680,13 +733,19 @@ válido, que las imágenes tienen una resolución correcta y que el informe est�
 
 Para el completado, abre `pruebas-completado.html`:
 
-- **Herramientas** (8 pruebas): Delaunay, Cholesky por bloques, difusión armónica, punto más
-  cercano, Umeyama, partido de aristas, distancia al píxel conocido y Telea.
-- **Casos sintéticos** (6): normal, normales invertidas, ojos y boca abiertos, zona dañada con ruido,
+- **Herramientas** (9 pruebas): Delaunay, Cholesky por bloques, difusión armónica, punto más
+  cercano, Umeyama, plano de simetría (lo encuentra y rechaza una cara muy asimétrica), partido de
+  aristas, distancia al píxel conocido y Telea.
+- **Casos sintéticos** (9): normal, normales invertidas, ojos y boca abiertos, zona dañada con ruido,
   sin UV ni textura y muy degradada. Cada uno comprueba los criterios de la tarea: anclaje ≥ 70 %,
   distancia en zonas ancladas (media ≤ 0,5 mm, p95 ≤ 1 mm), error en huecos y zona dañada ≤ 1,5 mm,
   nada fuera del contorno, disco válido, color ≤ 3/255, costuras ≤ 1,5 × el gradiente interior,
   sin espejo ni giro, parche ≤ 5/255 y tiempos.
+- **Casos de simetría** (7, 8 y 9): falta la mejilla izquierda; falta y además la derecha tiene un
+  bulto de 2 mm que la izquierda no tiene; y la mejilla está pero «estimada» (hundida 4 mm, confianza
+  baja y color liso tapado). Comprueban el plano (≤ 2° y ≤ 1 mm), el error en la mejilla frente a la
+  forma verdadera, que sea menor que rellenando solo con el molde, el color frente al patrón verdadero
+  (≤ 6/255, con un tinte distinto en cada lado) y las costuras.
 
 Dos cosas de las pruebas que conviene saber:
 

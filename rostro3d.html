@@ -76,7 +76,7 @@
       </fieldset>
       <fieldset class="consent run-options">
         <legend class="visually-hidden">Opciones</legend>
-        <label class="check"><input type="checkbox" id="c-complete" checked><span><strong>Completar relieve y textura del rostro.</strong> Rellena las zonas que no se vieron bien con un molde que se ajusta a tu cara, y hace una textura nueva sin manchas. Tarda un poco más (en un teléfono, uno o dos minutos).</span></label>
+        <label class="check"><input type="checkbox" id="c-complete" checked><span><strong>Completar relieve y textura del rostro.</strong> Rellena las zonas que no se vieron bien con el otro lado de tu cara (si se vio) o con un molde que se ajusta a tu cara, y hace una textura nueva sin manchas. Tarda un poco más (en un teléfono, uno o dos minutos).</span></label>
       </fieldset>
       <div id="run-idle" class="actions"><button id="start" class="btn btn-primary" type="button" disabled>Reconstruir en 3D</button></div>
       <div id="run-active" class="process-running" hidden>
@@ -163,7 +163,7 @@
         <li>No comprueba la identidad: si mezclas videos de personas distintas, saldrá una cara que no es de ninguna.</li>
         <li>No incluye pelo, cuello ni la parte de atrás de la cabeza.</li>
         <li>Si la cabeza casi no gira, la profundidad se estima a partir de una cara promedio y el resultado se marca como <em>parcial</em>. Lo que se ve de un solo lado se completa con el reflejo del otro: ninguna cara es simétrica del todo. «Ver precisión» muestra qué zonas se midieron y cuáles no.</li>
-        <li>«Completar relieve y textura» ajusta un molde de cara (la cara promedio del detector) a tu captura. Donde el molde se parece a lo medido (similitud de 70 % o más) manda lo medido; los huecos y las zonas dudosas se rellenan con el molde, que es una forma <strong>genérica</strong>, no la tuya. El color de esas zonas se inventa a partir de la piel de alrededor. Si menos del 70 % de la cara queda bien anclada, no se usa y verás la captura original. El mapa de métodos (rojo: color medido, verde: rellenado, azul: piel copiada) muestra qué es qué.</li>
+        <li>«Completar relieve y textura» ajusta un molde de cara (la cara promedio del detector) a tu captura. Donde el molde se parece a lo medido (similitud de 70 % o más) manda lo medido; si falta un trozo y el otro lado de tu cara sí se midió, se rellena con el <strong>reflejo de tu propia cara</strong>, corregido para que encaje en el borde (ninguna cara es simétrica del todo, así que puede no ser exacto). Lo que no tiene reflejo se rellena con el molde, que es una forma <strong>genérica</strong>, no la tuya, y su color se inventa a partir de la piel de alrededor. Si tu cara sale muy asimétrica (un gesto, la cabeza ladeada), no se usa el reflejo y se avisa. Si menos del 70 % de la cara queda bien anclada, no se usa y verás la captura original. El mapa de métodos (rojo: color medido, amarillo: reflejo, verde: rellenado, azul: piel copiada) muestra qué es qué.</li>
         <li>Todo se calcula en tu dispositivo. Los archivos solo existen en la memoria de esta pestaña hasta que los descargas.</li>
       </ul>
     </details>

@@ -10,8 +10,17 @@ import { delaunay, rng } from './completado-malla.js';
 
 const g = (x, y, cx, cy, sx, sy) => Math.exp(-(((x - cx) / sx) ** 2) - (((y - cy) / sy) ** 2));
 
+/**
+ * Asimetría de los casos «asimétrica»: la mejilla derecha 2 mm más alta (sobre todo frente a la
+ * mejilla izquierda, donde falta el dato: el reflejo trae ese bulto que el lado izquierdo no tiene).
+ */
+export const ASIMETRIA = (x, y) => 0.2 * g(x, y, 3.6, -1.2, 2.2, 2.6);
+
 /** Altura de la superficie de referencia en cm (x derecha, y arriba, z hacia el frente). */
-export function refHeight(x, y) {
+export function refHeight(x, y, asimetrica = false) {
+  return baseHeight(x, y) + (asimetrica ? ASIMETRIA(x, y) : 0);
+}
+function baseHeight(x, y) {
   const b = 1 - (x / 7.6) ** 2 - (y / 11) ** 2;
   let z = 9 * Math.sqrt(Math.max(0.0001, b)) - 6.2;
   z += 2.2 * g(x, y, 0, -0.5, 0.9, 2.6) + 0.8 * g(x, y, 0, -2.6, 1.4, 0.9);   // nariz: dorso y punta
@@ -29,6 +38,9 @@ export const HOLES = [
   { cx: 3.1, cy: 2.0, rx: 1.15, ry: 0.5 }, { cx: -3.1, cy: 2.0, rx: 1.15, ry: 0.5 }, { cx: 0, cy: -4.6, rx: 2.1, ry: 0.42 },
 ];
 export const DAMAGE = { cx: 3.4, cy: -2.2, r: 1.6 };
+/** Mejilla izquierda sin datos (casos de simetría). */
+export const MEJILLA = { cx: -3.7, cy: -1.4, rx: 1.9, ry: 2.3 };
+const SIMETRIA_CASOS = { mejilla: { hueco: true }, mejillaAsimetrica: { hueco: true, asim: true }, mejillaDudosa: { dudosa: true } };
 export const POSE = { yaw: 25, pitch: -10, t: [0.03, -0.02, 0.40] };
 
 const inEll = (x, y, e) => ((x - e.cx) / e.rx) ** 2 + ((y - e.cy) / e.ry) ** 2 < 1;
@@ -76,9 +88,10 @@ function pore(x, y, k) {
 }
 
 /**
- * Captura sintética. caso: 'normal' | 'invertida' | 'huecos' | 'danada' | 'sinTextura' | 'degradada'.
+ * Captura sintética. caso: 'normal' | 'invertida' | 'huecos' | 'danada' | 'sinTextura' | 'degradada'
+ * | 'mejilla' | 'mejillaAsimetrica' | 'mejillaDudosa' (simetría).
  * Devuelve { positions (m), faces, uvs (glTF: v hacia abajo) | null, texture { data RGBA, size } | null,
- *            positionsCm, faceRegion(x, y) }.
+ *            measured (texeles medidos) | null, confianza (por vértice) | null, positionsCm, n, asimetrica }.
  */
 export function rostroSintetico(caso = 'normal', { vertices = 800, texSize = 1024, poros = true } = {}) {
   const R = rng(caso === 'degradada' ? 99 : 5); const area = Math.PI * MASK.rx * MASK.ry; const h = Math.sqrt(area / (vertices * Math.sqrt(3) / 2));
@@ -86,7 +99,8 @@ export function rostroSintetico(caso = 'normal', { vertices = 800, texSize = 102
   // Borde de la máscara y de los huecos (si los hay), y puntos interiores en rejilla hexagonal con ruido.
   const ring = (e, step) => { const per = Math.PI * (3 * (e.rx + e.ry) - Math.sqrt((3 * e.rx + e.ry) * (e.rx + 3 * e.ry))); const k = Math.max(8, Math.round(per / step)); for (let i = 0; i < k; i++) { const t = (2 * Math.PI * i) / k; P.push(e.cx + e.rx * Math.cos(t), e.cy + e.ry * Math.sin(t)); } };
   ring({ cx: 0, cy: MASK.cy, rx: MASK.rx, ry: MASK.ry }, h);
-  const holes = caso === 'huecos' ? HOLES : [];
+  const sc = SIMETRIA_CASOS[caso] || {};
+  const holes = caso === 'huecos' ? HOLES : sc.hueco ? [MEJILLA] : [];
   for (const e of holes) ring(e, h * 0.7);
   for (let row = 0, y = MASK.cy - MASK.ry; y <= MASK.cy + MASK.ry; row++, y += h * Math.sqrt(3) / 2) {
     for (let x = -MASK.rx + (row % 2 ? h / 2 : 0); x <= MASK.rx; x += h) {
@@ -109,7 +123,15 @@ export function rostroSintetico(caso = 'normal', { vertices = 800, texSize = 102
   }
   F = keep;
   const Xcm = new Float64Array(n * 3);
-  for (let i = 0; i < n; i++) { Xcm[i * 3] = px[i]; Xcm[i * 3 + 1] = py[i]; Xcm[i * 3 + 2] = refHeight(px[i], py[i]); }
+  for (let i = 0; i < n; i++) { Xcm[i * 3] = px[i]; Xcm[i * 3 + 1] = py[i]; Xcm[i * 3 + 2] = refHeight(px[i], py[i], !!sc.asim); }
+  // Mejilla «dudosa»: la forma está pero mal (hundida 4 mm, como cuando la reconstrucción la estima sin
+  // verla) y su confianza es baja; su color, el liso con el que la app tapa lo que no vio.
+  let confianza = null;
+  const dudosaPeso = (x, y) => { const r2 = ((x - MEJILLA.cx) / MEJILLA.rx) ** 2 + ((y - MEJILLA.cy) / MEJILLA.ry) ** 2; return r2 >= 1 ? 0 : (1 - r2) ** 0.5; };
+  if (sc.dudosa) {
+    confianza = new Float32Array(n).fill(1);
+    for (let i = 0; i < n; i++) { const wgt = dudosaPeso(px[i], py[i]); Xcm[i * 3 + 2] -= 0.4 * wgt; if (wgt > 0) confianza[i] = 0.1; }
+  }
   if (caso === 'danada') {
     const ids = []; for (let i = 0; i < n; i++) if (Math.hypot(px[i] - DAMAGE.cx, py[i] - DAMAGE.cy) < DAMAGE.r) ids.push(i);
     for (const i of ids) Xcm[i * 3 + 2] += (R() + R() + R() - 1.5) * 0.9;           // ruido fuerte
@@ -121,19 +143,22 @@ export function rostroSintetico(caso = 'normal', { vertices = 800, texSize = 102
   }
   if (caso === 'invertida') for (let t = 0; t < F.length / 3; t++) { const a = F[t * 3 + 1]; F[t * 3 + 1] = F[t * 3 + 2]; F[t * 3 + 2] = a; }
   const positions = poseToWorld(Xcm);
-  let uvs = null; let texture = null;
+  let uvs = null; let texture = null; let measured = null;
   if (caso !== 'sinTextura') {
     const toUV = (x, y) => [0.04 + 0.92 * (x + MASK.rx) / (2 * MASK.rx), 0.04 + 0.92 * (MASK.cy + MASK.ry - y) / (2 * MASK.ry)];
     uvs = new Float64Array(n * 2); for (let i = 0; i < n; i++) { const [u, v] = toUV(px[i], py[i]); uvs[i * 2] = u; uvs[i * 2 + 1] = v; }
     const S = texSize; const data = new Uint8ClampedArray(S * S * 4);
+    if (sc.dudosa) measured = new Uint8Array(S * S).fill(1);
     for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
       const u = (x + 0.5) / S; const v = (y + 0.5) / S;
       const cx = ((u - 0.04) / 0.92) * 2 * MASK.rx - MASK.rx; const cy = MASK.cy + MASK.ry - ((v - 0.04) / 0.92) * 2 * MASK.ry;
-      const c = patternColor(cx, cy); const o = (y * S + x) * 4; const l = poros ? 7 * pore(x, y, 0) : 0;
+      const o = (y * S + x) * 4;
+      if (sc.dudosa && dudosaPeso(cx, cy) > 0) { data[o] = 172; data[o + 1] = 140; data[o + 2] = 124; data[o + 3] = 255; measured[y * S + x] = 0; continue; }
+      const c = patternColor(cx, cy); const l = poros ? 7 * pore(x, y, 0) : 0;
       for (let k = 0; k < 3; k++) data[o + k] = Math.max(0, Math.min(255, Math.round(c[k] + l + (poros ? 2 * pore(x, y, k + 1) : 0))));
       data[o + 3] = 255;
     }
     texture = { data, size: S };
   }
-  return { caso, positions, faces: Uint32Array.from(F), uvs, texture, positionsCm: Xcm, n };
+  return { caso, positions, faces: Uint32Array.from(F), uvs, texture, measured, confianza, positionsCm: Xcm, n, asimetrica: !!sc.asim };
 }
